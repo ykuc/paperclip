@@ -80,40 +80,6 @@ describePostgres("saved harness account preflight", () => {
     if (home) await rm(home, { recursive: true, force: true });
   });
 
-  it.each([true, false])("keeps saved-agent lifecycle hello probes behind the dispatcher (canonical=%s)", async canonical => {
-    for (const key of Object.keys(process.env).filter(key => /^(?:LD_|DYLD_|NODE_OPTIONS$|NODE_PATH$|GIT_CONFIG|GIT_SSH|GIT_EXEC_PATH)/.test(key))) vi.stubEnv(key, undefined);
-    vi.stubEnv("NODE_PATH", undefined);
-    const pinned = { command: "/trusted/dispatch", cwd: home, extraArgs: [] };
-    await db.update(agents).set({ adapterConfig: { model: "openrouter/anthropic/claude-sonnet-4.5", ...pinned,
-      command: canonical ? pinned.command : "pi" }, runtimeConfig: { aiConnection: binding,
-      isolatedRuntimeLaunchPolicy: { version: 1, ...pinned },
-    } }).where(eq(agents.id, agent.id));
-    if (canonical) {
-      await expect(verify()).resolves.toBe("complete");
-      expect(probe).toHaveBeenCalledOnce();
-      expect(probe.mock.calls[0][1].config).toMatchObject(pinned);
-    } else {
-      await expect(verify()).rejects.toMatchObject({ code: "isolated_runtime_launch_policy_rejected" });
-      expect(allocate).not.toHaveBeenCalled();
-      expect(probe).not.toHaveBeenCalled();
-    }
-  });
-
-  it("rejects a stale saved-agent managed environment probe before adapter access", async () => {
-    for (const key of Object.keys(process.env).filter(key => /^(?:LD_|DYLD_|NODE_OPTIONS$|NODE_PATH$|GIT_CONFIG|GIT_SSH|GIT_EXEC_PATH)/.test(key))) vi.stubEnv(key, undefined);
-    vi.stubEnv("NODE_PATH", undefined);
-    const pinned = { command: "/trusted/dispatch", cwd: home, extraArgs: [] };
-    await db.update(agents).set({ adapterConfig: pinned, runtimeConfig: {
-      isolatedRuntimeLaunchPolicy: { version: 1, ...pinned },
-    } }).where(eq(agents.id, agent.id));
-    const service = realEnvironmentTests(db, {} as PluginWorkerManager);
-    const context = { companyId: agent.companyId, adapterType: agent.adapterType, config: { ...pinned, command: "pi" } };
-    await expect(service.testManagedEnvironment(agent.adapterType, context, binding,
-      {} as Parameters<typeof service.testManagedEnvironment>[3], agent.id))
-      .rejects.toMatchObject({ code: "isolated_runtime_launch_policy_rejected" });
-    expect(probe).not.toHaveBeenCalled();
-  });
-
   it("rejects a missing default before allocating a target", async () => {
     await db.delete(aiProviderDefaults).where(eq(aiProviderDefaults.companyId, agent.companyId));
     const failure = await verify().catch(error => error);

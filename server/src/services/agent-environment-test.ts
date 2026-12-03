@@ -1,4 +1,3 @@
-import { assertIsolatedRuntimeLaunchPolicy } from "./heartbeat/isolated-runtime-launch-policy.js";
 import { join } from "node:path";
 import { probePluginRunnerEnvironment } from "./native-runtime/plugin-runner-probe.js";
 import { pluginRunnerAiConnectionRequiredTestResult } from "./plugin-runner-ai-connection.js";
@@ -88,7 +87,6 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     companyId: string;
     adapterType: string;
     environmentId: string | null;
-    isolatedRuntimeLaunchPolicy?: boolean;
   }): Promise<{
     executionTarget: AdapterExecutionTarget | null;
     environmentName: string | null;
@@ -130,16 +128,10 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     // managed sandbox, so a passing Test validates the wrong execution target.
     // With no active managed sandbox the Test fails closed — never local.
     let environment = requestedEnvironment;
-    if (input.isolatedRuntimeLaunchPolicy && requestedEnvironment.driver !== "local") {
-      throw unprocessable("The isolated dispatcher owns its execution environment; remote probes are unavailable.", { code: "isolated_runtime_probe_unsupported" });
-    }
     if (requestedEnvironment.driver === "local") {
       const managedSandboxOnly =
         (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
       if (managedSandboxOnly) {
-        if (input.isolatedRuntimeLaunchPolicy) {
-          throw unprocessable("The isolated dispatcher cannot allocate a managed probe environment.", { code: "isolated_runtime_probe_unsupported" });
-        }
         const managedSandboxEnvironment = await environmentsSvc.findManagedSandboxEnvironment(
           input.companyId,
         );
@@ -542,10 +534,6 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   }
 
   async function testManagedEnvironment(adapterType: string, context: Parameters<ReturnType<typeof requireServerAdapter>["testEnvironment"]>[0], binding: AiConnectionBinding, managed: Awaited<ReturnType<typeof prepareManagedAiRuntime>>, agentId?: string) {
-    if (agentId) {
-      const [agent] = await db.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, context.companyId)));
-      if (agent) assertIsolatedRuntimeLaunchPolicy(agent, context.config, { phase: "final", adapterType, managedHome: managed.home });
-    }
     const startedAt = new Date();
     if (adapterType === "paperclip_runner" && binding.provider === "google" && context.config.provider === "acpx"
       && context.config.acpxAgent === "antigravity" && managed.home) {

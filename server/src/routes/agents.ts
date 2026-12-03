@@ -1,4 +1,3 @@
-import { assertIsolatedRuntimeLaunchPolicy, hasIsolatedRuntimeLaunchPolicy } from "../services/heartbeat/isolated-runtime-launch-policy.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
@@ -3214,10 +3213,6 @@ export function agentRoutes(
   });
 
   async function validateManagedAgentBinding(req: Request, companyId: string, agentId: string, adapterType: string, config: Record<string, unknown>, binding: AiRuntimeConnectionBinding, environmentId: string | null | undefined, probe: "none" | "legacy" | "always", newAgent = false, validateModelCatalog = false) {
-    const isolatedAgent = isUuidLike(agentId) ? await svc.getById(agentId) : null;
-    if (isolatedAgent && hasIsolatedRuntimeLaunchPolicy(isolatedAgent)) {
-      throw unprocessable("Managed connection adoption is unavailable for an isolated dispatcher profile.", { code: "isolated_runtime_probe_unsupported" });
-    }
     if (binding.mode === "router") {
       const settings = await import("../services/instance-settings.js");
       if (!(await settings.instanceSettingsService(db).getExperimental()).enableAiConnectionRouters) throw unprocessable("Ask your instance operator to enable AI connection routing.");
@@ -3327,12 +3322,8 @@ export function agentRoutes(
         if (savedAgent.companyId !== companyId) throw notFound("Agent not found");
         await assertCanConfigureAgentSetup(req, savedAgent);
       }
-      if (savedAgent) assertIsolatedRuntimeLaunchPolicy(savedAgent, inputAdapterConfig, { adapterType: type });
       const testingSetup = savedAgent ? isAgentSetupDraft(savedAgent) : false;
       let poolBinding = requestedBinding ?? (savedAgent?.runtimeConfig?.aiConnection ? aiRuntimeConnectionBindingSchema.parse(savedAgent.runtimeConfig.aiConnection) : undefined);
-      if (savedAgent && hasIsolatedRuntimeLaunchPolicy(savedAgent) && poolBinding) {
-        throw unprocessable("Managed probes are unavailable for an isolated dispatcher profile.", { code: "isolated_runtime_probe_unsupported" });
-      }
       const prospectiveCursorDefault = type === "cursor_cloud" && !savedAgent
         && (req.body.runner === undefined || req.body.runner === "auto")
         && managedCursorApiDefaultEnabled((await instanceSettings.get()).experimental);
@@ -3479,7 +3470,6 @@ export function agentRoutes(
           agentId: savedAgentId ?? undefined,
           adapterType: type,
           environmentId: requestedEnvironmentId,
-          isolatedRuntimeLaunchPolicy: savedAgent ? hasIsolatedRuntimeLaunchPolicy(savedAgent) : false,
         });
 
       let releaseStatus: "released" | "failed" = "released";
@@ -3574,7 +3564,6 @@ export function agentRoutes(
             effectiveAdapterConfig.apiKey = req.body.testCredentials.API_SERVER_KEY;
           }
         }
-        if (savedAgent) assertIsolatedRuntimeLaunchPolicy(savedAgent, effectiveAdapterConfig, { phase: "final", adapterType: type });
         const result = aiBinding ? await withManagedAiProbe(db, { companyId, agentId: req.body.agentId ?? "", responsibleUserId: responsibleUserForAiRequest(req), adapterType: type, binding: aiBinding, config: effectiveAdapterConfig, allowUninstalledPersonal: !savedAgentId || testingSetup, allowUninstalledShared: (!savedAgentId || testingSetup) && await canInstallSharedAiConnectionForNewAgent(db, req, companyId, aiBinding) }, async managed => {
           const managedAiCredentialHome = type === "paperclip_runner" && (asRecord(managed.config)?.provider === "codex"
             || (asRecord(managed.config)?.provider === "acpx" && asRecord(managed.config)?.acpxAgent === "antigravity")) && managed.home
