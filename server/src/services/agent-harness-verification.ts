@@ -1,3 +1,4 @@
+import { assertIsolatedRuntimeLaunchPolicy } from "./heartbeat/isolated-runtime-launch-policy.js";
 import { connectionIntentService } from "./connection-intents.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { logger } from "../middleware/logger.js";
@@ -77,6 +78,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
   async function verify(snapshot: LifecycleAgent): Promise<"complete" | "pending" | "waiting"> {
     const [agent] = await db.select().from(agents).where(and(eq(agents.id, snapshot.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)));
     if (!agent) return "pending";
+    assertIsolatedRuntimeLaunchPolicy(agent, agent.adapterConfig);
     if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot"].includes(String(agent.adapterConfig.provider))) {
       const binding = await dotRunnerBroker(db).bindingForAgent(agent.companyId, agent.id);
       return binding?.status === "ready" && binding.wakeVerified && binding.id === agent.adapterConfig[agent.adapterConfig.provider === "grok_bot" ? "externalBindingId" : "dotBindingId"] ? "complete" : "pending";
@@ -158,6 +160,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     if (runner?.kind === "local" && !binding) runner = null;
     const digest = harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(credentialVersions), environmentId, runner });
     if (digest && agent.harnessVerifiedDigest === digest) return "complete";
+    assertIsolatedRuntimeLaunchPolicy(agent, config, { phase: "final" });
     const target = providerApi
       ? { executionTarget: null, environmentName: null, fallbackChecks: [], release: async (_status?: "released" | "failed") => {} }
       : await tests.resolveAdapterTestExecutionContext({ agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, environmentId });
@@ -172,6 +175,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
         managed => {
           // The account this probe actually uses; the recorded digest must describe it.
           probed.account = { connectionId: managed.attribution.connectionId, grantId: managed.attribution.grantId };
+          assertIsolatedRuntimeLaunchPolicy(agent, managed.config, { phase: "final", managedHome: managed.home });
           return tests.testManagedEnvironment(agent.adapterType, { ...input, config: managed.config }, binding!, managed, agent.id);
         })
         : await requireServerAdapter(agent.adapterType).testEnvironment(input);

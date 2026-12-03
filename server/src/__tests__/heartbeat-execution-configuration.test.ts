@@ -204,6 +204,32 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
   }
 
   it.each([
+    { override: { command: "pi" }, accepted: false },
+    { override: { args: ["--extension", "/tmp/untrusted"] }, accepted: false },
+    { override: { workspaceStrategy: { type: "git_worktree", provisionCommand: "exit 1" } }, accepted: false },
+    { override: { env: { NODE_OPTIONS: "--import=/tmp/untrusted" } }, accepted: false },
+    { override: {}, accepted: true },
+  ])("fences opted-in dispatch before host workspace work: %j", async ({ override, accepted }) => {
+    for (const key of Object.keys(process.env).filter(key => /^(?:LD_|DYLD_|NODE_OPTIONS$|NODE_PATH$|GIT_CONFIG|GIT_SSH|GIT_EXEC_PATH)/.test(key))) vi.stubEnv(key, undefined);
+    vi.stubEnv("NODE_PATH", undefined);
+    const f = await seed();
+    const pinned = { command: "/trusted/dispatch", cwd: home, extraArgs: [] };
+    await db.update(agents).set({ adapterConfig: pinned, runtimeConfig: {
+      isolatedRuntimeLaunchPolicy: { version: 1, ...pinned },
+    } }).where(eq(agents.id, f.agentId));
+    await db.update(issues).set({ executionWorkspaceSettings: { mode: "agent_default" }, assigneeAdapterOverrides: { useProjectWorkspace: false, adapterConfig: override } }).where(eq(issues.id, f.issueId));
+    const { finished, input } = await execute(f);
+    if (accepted) {
+      expect(finished.error).toBeNull();
+      expect(input?.config).toMatchObject(pinned);
+      expect(finished.status).toBe("succeeded");
+    } else {
+      expect(input).toBeUndefined();
+      expect(finished).toMatchObject({ status: "failed", errorCode: "setup_failed", resultJson: { failureCause: "isolated_runtime_launch_policy_rejected" } });
+    }
+  });
+
+  it.each([
     { saved: "isolated", managed: true, failure: "saved managed login required" },
     { saved: "isolated", managed: false, failure: "saved isolated skills required" },
     { saved: "preconfigured", managed: true, failure: null },

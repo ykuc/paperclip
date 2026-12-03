@@ -1,3 +1,4 @@
+import { assertIsolatedRuntimeLaunchPolicy } from "./heartbeat/isolated-runtime-launch-policy.js";
 import { join } from "node:path";
 import { probePluginRunnerEnvironment } from "./native-runtime/plugin-runner-probe.js";
 import { pluginRunnerAiConnectionRequiredTestResult } from "./plugin-runner-ai-connection.js";
@@ -534,6 +535,10 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   }
 
   async function testManagedEnvironment(adapterType: string, context: Parameters<ReturnType<typeof requireServerAdapter>["testEnvironment"]>[0], binding: AiConnectionBinding, managed: Awaited<ReturnType<typeof prepareManagedAiRuntime>>, agentId?: string) {
+    if (agentId) {
+      const [agent] = await db.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, context.companyId)));
+      if (agent) assertIsolatedRuntimeLaunchPolicy(agent, context.config, { phase: "final", adapterType, managedHome: managed.home });
+    }
     const startedAt = new Date();
     if (adapterType === "paperclip_runner" && binding.provider === "google" && context.config.provider === "acpx"
       && context.config.acpxAgent === "antigravity" && managed.home) {
