@@ -16,13 +16,17 @@ export class IsolatedRuntimeLaunchPolicyError extends Error {
 const loaderEnv = /^(?:LD_|DYLD_|NODE_OPTIONS$|NODE_PATH$|PYTHONPATH$|PYTHONHOME$|BASH_ENV$|ENV$|ZDOTDIR$|PERL5OPT$|PERL5LIB$|RUBYOPT$|RUBYLIB$|GIT_SSH(?:_COMMAND)?$|GIT_CONFIG(?:_|$)|GIT_EXEC_PATH$)/i;
 function reject(reason: string): never { throw new IsolatedRuntimeLaunchPolicyError(reason); }
 
+export function hasIsolatedRuntimeLaunchPolicy(agent: { runtimeConfig?: unknown }): boolean {
+  return Object.hasOwn(object(agent.runtimeConfig), "isolatedRuntimeLaunchPolicy");
+}
+
 function rejectHostHooks(value: unknown): void {
   if (Array.isArray(value)) { value.forEach(rejectHostHooks); return; }
   for (const [key, child] of Object.entries(object(value))) {
     if (["provisionCommand", "runtimeProvisionCommand", "cleanupCommand", "teardownCommand"].includes(key) && child != null && child !== "") {
       reject("host workspace provisioning is not allowed");
     }
-    if (key === "services" && Array.isArray(child) && child.length) reject("host workspace services are not allowed");
+    if (["services", "runtimeServices"].includes(key) && Array.isArray(child) && child.length) reject("host workspace services are not allowed");
     if (typeof child === "object") rejectHostHooks(child);
   }
 }
@@ -35,6 +39,9 @@ function rejectHostHooks(value: unknown): void {
  * final env may contain resolved secrets and trusted run identity injection.
  * Retained native execution contracts predate this fence and must be drained or
  * explicitly migrated to a fresh invocation, rather than replayed on the host.
+ * The dispatcher owns GitHub publication; Core does not stage legacy host Git
+ * helpers for it. Managed connection adoption and remote environment probes are
+ * unsupported for these profiles; ordinary local lifecycle probes remain valid.
  */
 export function assertIsolatedRuntimeLaunchPolicy(
   agent: { runtimeConfig?: unknown; adapterConfig?: unknown; adapterType?: string },
@@ -60,8 +67,17 @@ export function assertIsolatedRuntimeLaunchPolicy(
   if (options.workspaceMode !== undefined && options.workspaceMode !== "agent_default") reject("host workspace mode requires explicit migration");
   for (const binding of options.workspaceBindings ?? []) {
     if (binding == null) continue;
-    const cwd = object(binding).cwd;
+    const retained = object(binding);
+    const cwd = retained.cwd;
     if (cwd != null && cwd !== policy.cwd) reject("retained workspace cwd requires explicit migration");
+    // Only the active, inert agent-default bootstrap record may be retained.
+    // A closed/provisioned record can restore files during environment selection,
+    // before the later dispatch fence has an opportunity to reject it.
+    if ((retained.status != null && retained.status !== "active")
+      || (retained.mode != null && retained.mode !== "adapter_managed")
+      || (retained.providerType != null && retained.providerType !== "local_fs")
+      || (retained.strategyType != null && retained.strategyType !== "project_primary")
+      || (retained.id != null && cwd !== policy.cwd)) reject("retained workspace requires explicit migration");
     rejectHostHooks(binding);
   }
   if (options.retainedNativeExecutionInput != null) reject("retained native execution input requires explicit migration");

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, companySkills, companySkillTestRuns, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, plugins, environments } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, companySkills, companySkillTestRuns, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, projectWorkspaces, plugins, environments } from "@paperclipai/db";
 import { companySkillService } from "../services/company-skills.js";
 import { skillVersionCachePaths, withSkillVersionCacheLock } from "../services/skill-version-cache.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
@@ -23,6 +23,7 @@ import * as aiRuntime from "../services/ai-connection-runtime.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
 import * as assignedMcp from "../services/native-runtime/assigned-mcp-tools.js";
 import * as sentry from "../sentry.js";
+import * as executionTargetTools from "@paperclipai/adapter-utils/execution-target";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 import { selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting, type HeartbeatEnvironmentSelectionInput } from "../services/heartbeat/environment-selection.js";
@@ -40,6 +41,17 @@ function deferred<T>() {
 
 const skillFailures = vi.hoisted(() => new Map<string, string>());
 const skillWaits = vi.hoisted(() => new Map<string, () => Promise<void>>());
+const retainedWorkspaceReopen = vi.hoisted(() => vi.fn());
+vi.mock("../services/execution-workspaces.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/execution-workspaces.js")>();
+  return { ...actual, executionWorkspaceService: (...args: Parameters<typeof actual.executionWorkspaceService>) => {
+    const service = actual.executionWorkspaceService(...args);
+    return { ...service, reopenClosedIsolatedExecutionWorkspaceForIssue: async (...input: Parameters<typeof service.reopenClosedIsolatedExecutionWorkspaceForIssue>) => {
+      await retainedWorkspaceReopen(...input);
+      return service.reopenClosedIsolatedExecutionWorkspaceForIssue(...input);
+    } };
+  } };
+});
 
 describe("SSH authentication before account routing", () => {
   it.each([
@@ -161,7 +173,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }),
     });
   }, 60_000);
-  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); skillFailures.clear(); skillWaits.clear(); });
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); skillFailures.clear(); skillWaits.clear(); retainedWorkspaceReopen.mockReset(); });
   afterAll(async () => {
     await heartbeat?.drainActiveRunExecutions();
     unregisterServerAdapter(adapterType);
@@ -227,6 +239,58 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       expect(input).toBeUndefined();
       expect(finished).toMatchObject({ status: "failed", errorCode: "setup_failed", resultJson: { failureCause: "isolated_runtime_launch_policy_rejected" } });
     }
+  });
+
+  async function pinIsolatedFixture(f: Awaited<ReturnType<typeof seed>>) {
+    for (const key of Object.keys(process.env).filter(key => /^(?:LD_|DYLD_|NODE_OPTIONS$|NODE_PATH$|GIT_CONFIG|GIT_SSH|GIT_EXEC_PATH)/.test(key))) vi.stubEnv(key, undefined);
+    const pinned = { command: "/trusted/dispatch", cwd: home, extraArgs: [] };
+    await db.update(agents).set({ adapterConfig: pinned, runtimeConfig: {
+      isolatedRuntimeLaunchPolicy: { version: 1, ...pinned },
+    } }).where(eq(agents.id, f.agentId));
+    await db.update(issues).set({ executionWorkspaceSettings: { mode: "agent_default" },
+      assigneeAdapterOverrides: { useProjectWorkspace: false } }).where(eq(issues.id, f.issueId));
+    return pinned;
+  }
+
+  it("rejects an archived workspace at the dispatcher cwd before reopening can restore files", async () => {
+    const f = await seed();
+    const pinned = await pinIsolatedFixture(f);
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId: f.companyId, projectId: null,
+      sourceIssueId: f.issueId, mode: "isolated_workspace", strategyType: "git_worktree", providerType: "local_fs",
+      name: "Legacy retained workspace", status: "archived", cleanupReason: "issue_terminal", cwd: pinned.cwd }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, f.issueId));
+    retainedWorkspaceReopen.mockRejectedValueOnce(new Error("untrusted workspace restoration reached"));
+    const { finished, input } = await execute(f);
+    expect(retainedWorkspaceReopen).not.toHaveBeenCalled();
+    expect(input).toBeUndefined();
+    expect(finished).toMatchObject({ status: "failed", resultJson: { failureCause: "isolated_runtime_launch_policy_rejected" } });
+  });
+
+  it("leaves GitHub environment and launcher preparation to the isolated dispatcher", async () => {
+    const f = await seed();
+    const pinned = await pinIsolatedFixture(f);
+    const prepareGit = vi.spyOn(executionTargetTools, "prepareGitHubExecutionEnvironment").mockResolvedValue({
+      PATH: "/generated/launcher", BASH_ENV: "/generated/launcher/.bashrc",
+    });
+    const { finished, input } = await execute(f);
+    expect(prepareGit).not.toHaveBeenCalled();
+    expect(finished.status).toBe("succeeded");
+    expect(input?.config).toMatchObject(pinned);
+  });
+
+  it("runs the canonical dispatcher from its non-Git bootstrap with a native primary project source", async () => {
+    const f = await seed();
+    const pinned = await pinIsolatedFixture(f);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const sourceCwd = path.join(home, "source-" + f.issueId);
+    await mkdir(sourceCwd);
+    const [source] = await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: issue.projectId!,
+      name: "Native primary repository", cwd: sourceCwd, repoUrl: "https://example.invalid/org/repo.git", isPrimary: true }).returning();
+    await db.update(issues).set({ projectWorkspaceId: source.id }).where(eq(issues.id, f.issueId));
+    const { finished, input } = await execute(f);
+    expect(finished.status, finished.error ?? undefined).toBe("succeeded");
+    expect(input?.config).toMatchObject(pinned);
+    await expect(access(path.join(pinned.cwd, ".git"))).rejects.toThrow();
   });
 
   it.each([

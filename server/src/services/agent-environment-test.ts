@@ -88,6 +88,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     companyId: string;
     adapterType: string;
     environmentId: string | null;
+    isolatedRuntimeLaunchPolicy?: boolean;
   }): Promise<{
     executionTarget: AdapterExecutionTarget | null;
     environmentName: string | null;
@@ -129,10 +130,16 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     // managed sandbox, so a passing Test validates the wrong execution target.
     // With no active managed sandbox the Test fails closed — never local.
     let environment = requestedEnvironment;
+    if (input.isolatedRuntimeLaunchPolicy && requestedEnvironment.driver !== "local") {
+      throw unprocessable("The isolated dispatcher owns its execution environment; remote probes are unavailable.", { code: "isolated_runtime_probe_unsupported" });
+    }
     if (requestedEnvironment.driver === "local") {
       const managedSandboxOnly =
         (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
       if (managedSandboxOnly) {
+        if (input.isolatedRuntimeLaunchPolicy) {
+          throw unprocessable("The isolated dispatcher cannot allocate a managed probe environment.", { code: "isolated_runtime_probe_unsupported" });
+        }
         const managedSandboxEnvironment = await environmentsSvc.findManagedSandboxEnvironment(
           input.companyId,
         );

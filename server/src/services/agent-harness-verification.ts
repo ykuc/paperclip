@@ -1,4 +1,4 @@
-import { assertIsolatedRuntimeLaunchPolicy } from "./heartbeat/isolated-runtime-launch-policy.js";
+import { assertIsolatedRuntimeLaunchPolicy, hasIsolatedRuntimeLaunchPolicy } from "./heartbeat/isolated-runtime-launch-policy.js";
 import { connectionIntentService } from "./connection-intents.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { logger } from "../middleware/logger.js";
@@ -163,7 +163,8 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     assertIsolatedRuntimeLaunchPolicy(agent, config, { phase: "final" });
     const target = providerApi
       ? { executionTarget: null, environmentName: null, fallbackChecks: [], release: async (_status?: "released" | "failed") => {} }
-      : await tests.resolveAdapterTestExecutionContext({ agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, environmentId });
+      : await tests.resolveAdapterTestExecutionContext({ agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, environmentId,
+        isolatedRuntimeLaunchPolicy: hasIsolatedRuntimeLaunchPolicy(agent) });
     let status: "released" | "failed" = "failed";
     // A holder, so the account the probe callback records survives control-flow narrowing.
     const probed: { account: { connectionId: string; grantId: string } | null } = { account: null };

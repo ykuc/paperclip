@@ -48,6 +48,19 @@ describe("isolated runtime prelaunch policy", () => {
     expect(() => assertIsolatedRuntimeLaunchPolicy(agent, config, { workspaceBindings: [{ cwd: "/old/host/worktree" }] })).toThrow(/retained workspace/);
     expect(() => assertIsolatedRuntimeLaunchPolicy(agent, config, { workspaceMode: "shared_workspace" })).toThrow(/workspace mode/);
   });
+  it.each(["archived", "cleanup_failed"])("refuses retained %s workspace before it can reopen even at pinned cwd", status => {
+    expect(() => assertIsolatedRuntimeLaunchPolicy(agent, config, { workspaceBindings: [{
+      status, cwd: config.cwd, mode: "isolated_workspace", strategyType: "git_worktree", providerType: "local_fs",
+    }] })).toThrow(/retained workspace/i);
+  });
+  it("allows a current active dispatcher workspace but not a provisioned legacy binding", () => {
+    expect(() => assertIsolatedRuntimeLaunchPolicy(agent, config, { workspaceBindings: [{
+      status: "active", cwd: config.cwd, mode: "adapter_managed", strategyType: "project_primary", providerType: "local_fs",
+    }] })).not.toThrow();
+    expect(() => assertIsolatedRuntimeLaunchPolicy(agent, config, { workspaceBindings: [{
+      status: "active", cwd: config.cwd, mode: "isolated_workspace", strategyType: "git_worktree", providerType: "local_fs",
+    }] })).toThrow(/retained workspace/i);
+  });
   it("allows only explicitly server-created scratch and credential homes", () => {
     expect(() => assertIsolatedRuntimeLaunchPolicy(agent, { ...config, env: { TMPDIR: "/trusted/scratch" } },
       { phase: "final", scratchDir: "/trusted/scratch" })).not.toThrow();
