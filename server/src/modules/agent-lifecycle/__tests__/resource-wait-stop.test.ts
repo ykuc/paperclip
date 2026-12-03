@@ -6,10 +6,11 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { resolveExternalTestDatabaseUrl } from "../../../__tests__/helpers/external-test-database.js";
 import { createAgentLifecycle, configureAgentLifecycle } from "../../../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../../../services/agent-lifecycle-driver.js";
-import { agentExecutionsHaveStopped } from "../../../services/agent-execution-stop.js";
+import { agentExecutionStopBlocker, agentExecutionsHaveStopped } from "../../../services/agent-execution-stop.js";
 import { canRetryStoppedRun } from "../../../services/cancelled-native-startup.js";
 import { legacyExecutionNeedsReconciliation } from "../../../services/legacy-execution-recovery.js";
-import { legacyControllerBootId } from "../../../services/legacy-controller-lease.js";
+import { legacyControllerBootId, proveLegacyController } from "../../../services/legacy-controller-lease.js";
+import { currentControllerProcessStamp } from "../../../services/controller-process-identity.js";
 import { PROCESS_START_REQUESTED } from "../../../services/native-local-process-stop.js";
 import { remoteTerminationReceipt } from "../../../services/remote-execution-termination.js";
 
@@ -138,5 +139,64 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       runnerProfileJson: { adapterDispatch: { adapterType: "http" } } }).where(eq(heartbeatRuns.id, run.id)).returning();
     expect(await canRetryStoppedRun(db, changed)).toBe(false);
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+  });
+
+  // Historical Finance PM/Planner shapes, reproduced in this suite's private DB.
+  // Diagnostic accounting and duration records must not become stop receipts.
+  it.each([
+    ["PM c0522604", "legacy_disposition_repair_suppressed"],
+    ["PM 07357db3", "legacy_disposition_repair_suppressed"],
+    ["PM 647ad5ce", "legacy_disposition_repair_suppressed"],
+    ["PM e3a4c15c", "legacy_disposition_repair_suppressed"],
+    ["Planner ea951f76", "legacy_disposition_repair_suppressed"],
+    ["Planner d3d24d59", "issue_reassigned"],
+  ])("retains legacy_stop_unproven for %s without a recognized stop proof", async (_name, errorCode) => {
+    const { agent, run } = await fixture(errorCode, "settled");
+    await db.update(heartbeatRuns).set({
+      controllerLeaseExpiresAt: null,
+      runnerProfileJson: { adapterDispatch: { adapterType: "pi_local" } },
+      usageJson: errorCode === "issue_reassigned" ? null : { accountingProviderWorkStarted: false },
+      resultJson: errorCode === "issue_reassigned" ? {
+        executionCancellation: { state: "requested" },
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false,
+          preparationSettledAt: "2000-01-01T00:00:02Z" },
+        startupCancellation: { beforeNativeSelection: false },
+      } : {},
+    }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(heartbeatRunEvents).values({ companyId: run.companyId, agentId: agent.id,
+      runId: run.id, seq: 1, eventType: "lifecycle", stream: "system", level: "info",
+      message: "task.run.measured", payload: { phase: "task.run.measured", outcome: "cancelled",
+        durationMs: 2000, durableSettlement: true } });
+    expect(await agentExecutionStopBlocker(db, [agent.id])).toBe("legacy_stop_unproven");
+    const work = configureAgentLifecycle(db, {
+      requiredPluginIds: async () => [], runPlugin: async () => "complete",
+      runHost: createLifecycleDriver(db, {} as never).runHost,
+    });
+    try {
+      await createAgentLifecycle(db).pauseAgent(agent.id);
+      await work.process(agent.id);
+      const [held] = await db.select().from(agents).where(eq(agents.id, agent.id));
+      expect(held.lifecycleState).toBe("pausing");
+    } finally { await work.stop(); }
+  });
+
+  it("keeps a live process blocked even when cancellation is acknowledged", async () => {
+    const { agent, run } = await fixture();
+    await db.update(heartbeatRuns).set({ processPid: process.pid,
+      resultJson: { executionCancellation: { state: "acknowledged" } },
+    }).where(eq(heartbeatRuns.id, run.id));
+    expect(await agentExecutionStopBlocker(db, [agent.id])).toBe("run_process_alive");
+  });
+
+  it("retains the hold when a historical controller belongs to an unprovable process space", async () => {
+    const { agent, run } = await fixture("legacy_disposition_repair_suppressed", "settled");
+    const stamp = currentControllerProcessStamp();
+    const controllerProcess = { ...stamp, bootId: randomUUID(), hostHash: stamp.hostHash === "a".repeat(32) ? "b".repeat(32) : "a".repeat(32) };
+    const [changed] = await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: null,
+      controllerProcess, controllerBootId: controllerProcess.bootId,
+      runnerProfileJson: { adapterDispatch: { adapterType: "pi_local" } }, resultJson: {},
+    }).where(eq(heartbeatRuns.id, run.id)).returning();
+    expect(await proveLegacyController(changed)).toEqual({ verdict: "unprovable", reason: "different_process_space" });
+    expect(await agentExecutionStopBlocker(db, [agent.id])).toBe("legacy_stop_unproven");
   });
 });
