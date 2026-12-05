@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueApprovals, approvals, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueApprovals, approvals, issueComments, issueRecoveryActions, issueThreadInteractions, issueRelations, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -18,6 +18,7 @@ import { settleConversationTurn } from "../agent-conversations.js";
 import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
 import { createDurableChatWakeupRequest } from "../durable-chat-wakeup.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { issueService } from "../issues.js";
 import { createHeartbeatRunControl } from "./run-control.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
 import { createHeartbeatRunState } from "./run-state.js";
@@ -1396,11 +1397,11 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       .toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
   });
 
-  async function serviceObservationFixture() {
+  async function serviceObservationFixture(status: "blocked" | "backlog" = "blocked") {
     const f = await fixture("queued");
     await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
-    const descriptor = { owner: { agentId: f.agent.id }, action: "Inspect service evidence" };
-    await db.update(issues).set({ status: "blocked", executionRunId: null, unblockDescriptor: descriptor }).where(eq(issues.id, f.issue.id));
+    const descriptor = status === "backlog" ? null : { owner: { agentId: f.agent.id }, action: "Inspect service evidence" };
+    await db.update(issues).set({ status, executionRunId: null, unblockDescriptor: descriptor }).where(eq(issues.id, f.issue.id));
     const deps = callbacks(db);
     deps.getAgent.mockResolvedValue({ ...f.agent, runtimeConfig: { ...f.agent.runtimeConfig, readyTasksOnly: true } });
     deps.instanceSettings.getExperimental.mockResolvedValue({} as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
@@ -1415,8 +1416,68 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     return { ...f, deps, queue, options, descriptor };
   }
 
+  it.each(["user", "system"] as const)("admits a trusted %s service result for parked backlog without promoting it", async actor => {
+    const f = await serviceObservationFixture("backlog");
+    await db.update(issues).set({ responsibleUserId: "queue-test-user" }).where(eq(issues.id, f.issue.id));
+    const [before] = await db.select().from(issues).where(eq(issues.id, f.issue.id));
+    const admitted = await f.queue.enqueueWakeup(f.agent.id, { ...f.options,
+      requestedByActorType: actor, manualUserWake: actor === "user" });
+    expect(admitted).toMatchObject({ status: "queued" });
+    f.deps.getSchedulingSuppression.mockResolvedValue({ suppressed: false, reason: null });
+    expect(await f.queue.claimQueuedRun({ ...admitted!, responsibleUserId: "queue-test-user" }))
+      .toMatchObject({ status: "running" });
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0])
+      .toMatchObject({ status: "backlog", unblockDescriptor: null,
+        statusVersion: before.statusVersion, lastStatusDecisionId: before.lastStatusDecisionId });
+  });
+
+  it("keeps a narrower caller guard for parked backlog service result admission", async () => {
+    const f = await serviceObservationFixture("backlog");
+    expect(await f.queue.enqueueWakeup(f.agent.id, { ...f.options,
+      issueStateGuard: { assigneeAgentId: f.agent.id, statuses: ["todo"] } })).toBeNull();
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0])
+      .toMatchObject({ status: "backlog", unblockDescriptor: null });
+  });
+
+  it.each(["agent descriptor", "human owner", "question", "approval", "recovery", "dependency", "unassigned", "normal reason", "agent forgery"])(
+    "does not broaden parked backlog service result admission with %s", async gate => {
+    const f = await serviceObservationFixture("backlog");
+    if (gate === "agent descriptor") await db.update(issues).set({ unblockDescriptor: {
+      owner: { agentId: f.agent.id }, action: "Keep this parked" } }).where(eq(issues.id, f.issue.id));
+    else await addServiceObservationGate(f, gate);
+    const options = gate === "normal reason" ? { ...f.options, reason: "manual_wake" }
+      : gate === "agent forgery" ? { ...f.options, requestedByActorType: "agent" as const,
+        requestedByActorId: f.agent.id, manualUserWake: false,
+        contextSnapshot: { serviceResultObservation: { statusVersion: f.issue.statusVersion } } } : f.options;
+    expect(await f.queue.enqueueWakeup(f.agent.id, options)).toBeNull();
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0].status).toBe("backlog");
+  });
+
+  it.each(["question", "approval", "recovery", "dependency", "new descriptor", "human owner", "version", "decision", "unassigned", "actor forgery"])(
+    "retires a parked backlog service observation after late %s", async gate => {
+    const f = await serviceObservationFixture("backlog");
+    const admitted = await f.queue.enqueueWakeup(f.agent.id, f.options);
+    expect(admitted).toMatchObject({ status: "queued" });
+    await db.update(issues).set({ executionRunId: admitted!.id }).where(eq(issues.id, f.issue.id));
+    await addServiceObservationGate(f, gate);
+    f.deps.getSchedulingSuppression.mockResolvedValue({ suppressed: false, reason: null });
+    expect(await f.queue.claimQueuedRun({ ...admitted!, responsibleUserId: "queue-test-user" })).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, admitted!.id)))[0])
+      .toMatchObject({ status: "cancelled", startedAt: null });
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0])
+      .toMatchObject({ status: "backlog", executionRunId: null });
+    expect(f.deps.executeRun).not.toHaveBeenCalled();
+  });
+
   async function addServiceObservationGate(f: Awaited<ReturnType<typeof serviceObservationFixture>>, gate: string) {
     const { company, issue, agent } = f;
+    if (gate === "dependency") {
+      const [blocker] = await db.insert(issues).values({ companyId: company.id, title: "Required before observation", status: "todo" }).returning();
+      await db.insert(issueRelations).values({ companyId: company.id, issueId: blocker.id, relatedIssueId: issue.id, type: "blocks" });
+      f.deps.issuesSvc.listDependencyReadiness.mockImplementation(issueService(db).listDependencyReadiness);
+    }
     if (gate === "question") await db.insert(issueThreadInteractions).values({ companyId: company.id, issueId: issue.id,
       kind: "ask_user_questions", status: "pending", payload: { questions: [] } } as never);
     if (gate === "approval") {

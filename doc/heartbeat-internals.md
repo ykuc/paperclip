@@ -115,11 +115,12 @@ agent has more than one queued run.
 ## Service result observations
 
 The exact `execution_service_result` wake lets an authenticated board user or
-internal system service notify the current owner of a blocked task, including
-when `readyTasksOnly` is enabled. It does not promote the task or clear its
-`unblockDescriptor`. Other `execution_` reasons do not receive this exception.
+internal system service notify the current owner of a blocked task or parked
+backlog work, including when `readyTasksOnly` is enabled. It does not promote
+the task or clear its `unblockDescriptor`. Other `execution_` reasons do not receive this exception.
 
-This exception requires an agent-owned wait and no pending human interaction,
+A blocked task requires an agent-owned wait; a backlog task must have a strictly
+null descriptor. Neither path allows a user assignee, pending human interaction,
 approval or active recovery. The queue stores its own status version, decision
 and descriptor snapshot. Claim checks the persisted wake's actor and exact
 snapshot again under the task lock; a new wait or owner retires the queued
@@ -128,7 +129,9 @@ coalesce into an observation, so retiring it cannot discard new person input.
 Dependency, budget, pause, cleanup and execution ownership gates still apply.
 The assignee must inspect the service result and current blockers before taking
 its normal authorized next action. The notification grants no new tool access
-and supplies no evidence that the blocked condition is resolved.
+and supplies no evidence that a blocked condition is resolved or parked work
+is ready to execute. A backlog observation retains its status and descriptor;
+the owner must still take its normal authorized checkout/repair action.
 
 ## Run history authorization reads
 

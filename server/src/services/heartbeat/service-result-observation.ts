@@ -23,9 +23,11 @@ export function isServiceResultOrigin(input: { reason?: string | null; requested
 export async function serviceResultObservation(tx: Db, issue: Issue, agentId: string): Promise<Record<string, unknown> | null> {
   const descriptor = parseObject(issue.unblockDescriptor);
   const owner = parseObject(descriptor.owner);
-  if (issue.status !== "blocked" || issue.assigneeAgentId !== agentId || issue.assigneeUserId
-    || owner.agentId !== agentId || Object.keys(owner).some(key => key !== "agentId")
-    || typeof descriptor.action !== "string" || !descriptor.action.trim()) return null;
+  const blockedOwnerWait = issue.status === "blocked" && owner.agentId === agentId
+    && Object.keys(owner).every(key => key === "agentId")
+    && typeof descriptor.action === "string" && Boolean(descriptor.action.trim());
+  const parkedOwnerWork = issue.status === "backlog" && issue.unblockDescriptor === null;
+  if (issue.assigneeAgentId !== agentId || issue.assigneeUserId || (!blockedOwnerWait && !parkedOwnerWork)) return null;
   const [approval] = await tx.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, and(
     eq(approvals.id, issueApprovals.approvalId), eq(approvals.companyId, issue.companyId),
   )).where(and(eq(issueApprovals.companyId, issue.companyId), eq(issueApprovals.issueId, issue.id),

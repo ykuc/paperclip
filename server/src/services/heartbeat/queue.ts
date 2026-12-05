@@ -3864,8 +3864,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const readyOnly = parseObject(agent.runtimeConfig).readyTasksOnly === true;
           const issueStateGuard = readyOnly
             ? { ...opts.issueStateGuard, assigneeAgentId: opts.issueStateGuard?.assigneeAgentId ?? agentId,
-                statuses: (opts.issueStateGuard?.statuses ?? [...READY_TASK_STATUSES, ...(observation ? ["blocked"] : [])])
-                  .filter(status => READY_TASK_STATUSES.includes(status) || (observation !== null && status === "blocked")) }
+                statuses: (opts.issueStateGuard?.statuses ?? [...READY_TASK_STATUSES, ...(observation && observationIssue ? [observationIssue.status] : [])])
+                  .filter(status => READY_TASK_STATUSES.includes(status) || (observation !== null && status === observationIssue?.status)) }
             : opts.issueStateGuard;
           const activeMonitorRun = issueStateGuard?.monitorNextCheckAt === undefined ? null
             : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
