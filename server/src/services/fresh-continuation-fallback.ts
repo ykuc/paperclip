@@ -387,6 +387,32 @@ export async function ensureFreshContinuation(db: Db, input: Input): Promise<Fre
  * (task, coordinator, run, recovery actions, workspace); rows the caller
  * already locked are locked again harmlessly.
  */
+async function readyOnlyBlocksRecovery(tx: Db, issue: typeof issues.$inferSelect,
+  run: typeof heartbeatRuns.$inferSelect, holds: Array<typeof issueRecoveryActions.$inferSelect>): Promise<boolean> {
+  if (!["backlog", "blocked"].includes(issue.status) || !issue.assigneeAgentId) return false;
+  const [agent] = await tx.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(and(
+    eq(agents.companyId, issue.companyId), eq(agents.id, issue.assigneeAgentId)));
+  if (object(agent?.runtimeConfig).readyTasksOnly !== true) return false;
+  if (issue.status === "backlog" || issue.unblockDescriptor) return true;
+  // Only a receipt for this exact status version can release a technical block.
+  // Legacy timestamps alone do not distinguish a failure from a person's wait.
+  const ownsTechnicalBlock = holds.some(hold =>
+    ["nativeFailureBlock", "legacyCancellationBlock", "nativeBootstrapFailureBlock"].some(key => {
+      const receipt = object(hold.evidence[key]);
+      return receipt.runId === run.id && receipt.statusVersion === Number(issue.statusVersion);
+    }) || (hold.evidence.workspaceFinalizationBlock !== undefined && holdOwnsBlockedStatus(hold, issue, run)));
+  if (!ownsTechnicalBlock) return true;
+  const taskHolds = await tx.select().from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+    inArray(issueRecoveryActions.status, ["active", "escalated"])));
+  const gates = [...holds, ...taskHolds];
+  if (gates.some(hold => blocksExecution(hold) && isHumanGate(hold) && !hold.evidence.executionReconciliation)
+    || gates.some(hold => hold.ownerUserId || hold.evidence.ownerGoneAttestation || hold.evidence.explicitUserContinuation)) return true;
+  if (await personOwnedTaskWait(tx, { companyId: issue.companyId, issue, run })) return true;
+  const readiness = await issueService(tx).listDependencyReadiness(issue.companyId, [issue.id], tx);
+  return readiness.get(issue.id)?.isDependencyReady === false;
+}
+
 export async function continueFreshInTransaction(tx: Db, input: Input): Promise<FreshContinuationResult> {
   const now = input.now && Number.isFinite(input.now.getTime()) ? input.now : new Date();
   const { companyId } = input;
@@ -411,6 +437,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(issueRecoveryActions.sourceIssueId, issue.id),
     or(sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${run.id}`)))
     .orderBy(asc(issueRecoveryActions.createdAt), asc(issueRecoveryActions.id)).for("update");
+  if (await readyOnlyBlocksRecovery(tx, issue, run, holds)) return { kind: "person_owned", reason: "task_not_ready" };
   const prior = holds.find(hold => object(hold.evidence.freshContinuation).sourceRunId === run.id);
   if (prior) {
     await settleLateHolds(tx, { companyId, issue, run, prior, holds: holds.filter(isOwnedReconciliationHold), now });
@@ -736,7 +763,7 @@ export async function settleHoldIntoAbandonedEpochContinuation(db: Db, input: {
 async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect; run: typeof heartbeatRuns.$inferSelect;
   prior: typeof issueRecoveryActions.$inferSelect; holds: Array<typeof issueRecoveryActions.$inferSelect>; now: Date }) {
   const { companyId, issue, run, prior, holds, now } = input;
-  if (!holds.length) return;
+  if (!holds.length || await readyOnlyBlocksRecovery(tx, issue, run, holds)) return;
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);

@@ -1,3 +1,6 @@
+import { createInitialDispatchCommand, initialDispatchEligible, readInitialDispatchConfig } from "../initial-dispatch-command.js";
+import { issueTreeControlService } from "../issue-tree-control.js";
+import { logger } from "../../middleware/logger.js";
 import { registerTaskWatchdogWork } from "../task-watchdog-work.js";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import { issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
@@ -53,6 +56,9 @@ export function registerIssueRecoveryWork(
   canRun: () => boolean,
   options: { backstopMs?: number; fullBackstopMs?: number } = {},
 ) {
+  const initialConfig = readInitialDispatchConfig();
+  const initialCommand = initialConfig ? createInitialDispatchCommand(initialConfig, undefined, message => logger.warn(message)) : null;
+  const treeControl = initialConfig ? issueTreeControlService(db) : null;
   const backstopMs = options.backstopMs ?? ISSUE_RECOVERY_BACKSTOP_MS;
   const fullBackstopMs = options.fullBackstopMs ?? options.backstopMs ?? ISSUE_RECOVERY_FULL_BACKSTOP_MS;
   /** A plain company hint: changed rows only, unless no full pass is recent. */
@@ -61,7 +67,7 @@ export function registerIssueRecoveryWork(
   /** When each company was last fully checked and last looked at for changes.
    * Full passes are saved, so a replaced or overlapping server keeps the same
    * hourly schedule instead of starting over with a full pass at boot. */
-  function fullPasses(queue: DeliveryQueue) {
+  function fullPasses(queue: DeliveryQueue, companyId?: string) {
     const completedAt = new Map<string, number>(), changedAt = new Map<string, number>();
     type Scan = { filter: SQL | null; startedAt: number; reloadCutoff?: number; unchecked: Set<string>;
       seen: Set<string>; savedDeferrals?: Map<string, number> };
@@ -95,6 +101,7 @@ export function registerIssueRecoveryWork(
       // it must not fail (and repeat) the pass it describes.
       await db.execute(sql`insert into issue_recovery_full_passes (company_id, queue, started_at)
         select c.id, ${queue}, ${at(startedAt)} from companies c where ${companies}
+          and ${companyId ? sql`c.id = ${companyId}::uuid` : sql`true`}
         on conflict (company_id, queue) do update set started_at = greatest(issue_recovery_full_passes.started_at, excluded.started_at)`)
         .catch(() => undefined);
     }
@@ -121,7 +128,8 @@ export function registerIssueRecoveryWork(
               or exists (select 1 from issue_recovery_deferrals d where d.queue = ${queue} and d.issue_id = ${issues.id}))`;
             // Unreadable deferrals mean a full reload, never a lost deadline.
             const saved = await db.execute<{ issue_id: string; due_at: string | Date }>(sql`select issue_id::text, due_at
-              from issue_recovery_deferrals where queue = ${queue}`).then(rows => [...rows], () => null);
+              from issue_recovery_deferrals where queue = ${queue}
+                and ${companyId ? sql`company_id = ${companyId}::uuid` : sql`true`}`).then(rows => [...rows], () => null);
             if (saved) {
               scan.savedDeferrals = new Map(saved.map(row => [row.issue_id, new Date(row.due_at).getTime()]));
               for (const [id, dueAt] of scan.savedDeferrals) deferred.set(id, dueAt);
@@ -255,9 +263,9 @@ export function registerIssueRecoveryWork(
     worker.invalidate(JSON.stringify({ companyId: scope.companyId, everyTask: true }));
     return true;
   }
-  function register(queue: DeliveryQueue, statuses: string[] | null, check: (scope: Scope) => Promise<unknown>, eligible?: SQL) {
+  function register(queue: DeliveryQueue, statuses: string[] | null, check: (scope: Scope) => Promise<unknown>, eligible?: SQL, initial = false) {
     const cursors = new Map<string, string>();
-    const passes = fullPasses(queue);
+    const passes = fullPasses(queue, initial ? initialConfig!.companyId : undefined);
     let enabled = false;
     let pass = createRecoveryPassReads();
     const worker: ReturnType<typeof registerScopedDeadlineWork<Entry, IssueRecoveryScope>> = registerScopedDeadlineWork<Entry, IssueRecoveryScope>(coordinator, {
@@ -273,6 +281,7 @@ export function registerIssueRecoveryWork(
         const key = scopeKey(scope);
         if (workSignalDebug.enabled) workSignalDebug.event(queue, "load", { scope: key });
         if (!enabled) { cursors.delete(key); passes.suppressed(); return []; }
+        if (initial && scope && !scope.reload && scope.companyId !== initialConfig!.companyId) return { rows: [], complete: true };
         if (await toCompany(scope, worker)) return { rows: null, complete: true };
         if (scope?.issueIds?.length === 0) return { rows: [], complete: true };
         const cursor = cursors.get(key);
@@ -286,7 +295,8 @@ export function registerIssueRecoveryWork(
           statuses ? inArray(issues.status, statuses) : or(isNotNull(issues.checkoutRunId), isNotNull(issues.executionRunId)),
           statuses ? isNull(issues.hiddenAt) : undefined,
           statuses ? isNull(issues.assigneeUserId) : undefined,
-          statuses ? or(isNotNull(issues.assigneeAgentId), eq(issues.status, "in_review")) : undefined,
+          initial ? isNull(issues.assigneeAgentId) : statuses ? or(isNotNull(issues.assigneeAgentId), eq(issues.status, "in_review")) : undefined,
+          initial ? eq(issues.companyId, initialConfig!.companyId) : undefined,
           eligible,
         )).orderBy(asc(issues.id)).limit(PAGE_SIZE);
         const complete = rows.length < PAGE_SIZE;
@@ -402,6 +412,20 @@ export function registerIssueRecoveryWork(
       },
     }, canRun);
   }
+  // Same transaction hints, boot/reconnect reconstruction and suppression gate
+  // as native task recovery. The controller owns model caching and final CAS.
+  const initialDispatch = initialConfig && initialCommand && treeControl ? register(DELIVERY_QUEUES.initialDispatch, ["todo"], async scope => {
+    const [issue] = await db.select().from(issues).where(and(eq(issues.id, scope.issueId), eq(issues.companyId, initialConfig.companyId))).limit(1);
+    if (!issue || !initialDispatchEligible(issue, initialConfig.companyId)) return;
+    if (await treeControl.getActivePauseHoldGate(issue.companyId, issue.id)) return;
+    const blockers = await db.select({ id: issueRelations.id }).from(issueRelations).where(and(
+      eq(issueRelations.companyId, issue.companyId), eq(issueRelations.relatedIssueId, issue.id), eq(issueRelations.type, "blocks"),
+      sql`not exists (select 1 from ${issues} blocker where blocker.id = ${issueRelations.issueId}
+        and blocker.company_id = ${issueRelations.companyId} and blocker.status = 'done')`,
+    )).limit(1);
+    if (blockers.length > 0 || await owner.schedulingSuppressed()) return;
+    await initialCommand(issue.id);
+  }, undefined, true) : null;
   const assignments = register(DELIVERY_QUEUES.strandedAssignments, ["todo", "in_progress", "in_review"], owner.stranded);
   const orphanBlockers = registerCompany(DELIVERY_QUEUES.orphanBlockers, "blockers", async scope => { await owner.orphanBlockers(scope); });
   const recoveryActions = registerCompany(DELIVERY_QUEUES.activeRecoveryActions, "actions", async scope => {
@@ -423,13 +447,14 @@ export function registerIssueRecoveryWork(
   // A reconnect can lose only another server's hints, whose writes the changed
   // rows find, so it rebuilds company by company instead of re-checking all.
   for (const queue of [DELIVERY_QUEUES.strandedAssignments, DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks,
+    ...(initialDispatch ? [DELIVERY_QUEUES.initialDispatch] : []),
     ...(assignedWork ? [DELIVERY_QUEUES.assignedWorkInvariant] : [])]) setDatabaseWorkReconnectHint(db, queue, ISSUE_RECOVERY_RELOAD_HINT);
   const watchdogs = registerTaskWatchdogWork(db, coordinator, {
     reconcile: owner.watchdogs, enabled: async () => !(await owner.schedulingSuppressed()),
   }, canRun);
-  const workers = [assignments, orphanBlockers, recoveryActions, dependencies, locks, watchdogs,
+  const workers = [...(initialDispatch ? [initialDispatch] : []), assignments, orphanBlockers, recoveryActions, dependencies, locks, watchdogs,
     ...(assignedWork ? [assignedWork] : [])];
-  const queues: string[] = [DELIVERY_QUEUES.strandedAssignments, DELIVERY_QUEUES.orphanBlockers, DELIVERY_QUEUES.activeRecoveryActions,
+  const queues: string[] = [...(initialDispatch ? [DELIVERY_QUEUES.initialDispatch] : []), DELIVERY_QUEUES.strandedAssignments, DELIVERY_QUEUES.orphanBlockers, DELIVERY_QUEUES.activeRecoveryActions,
     DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks, DELIVERY_QUEUES.taskWatchdogs,
     ...(assignedWork ? [DELIVERY_QUEUES.assignedWorkInvariant] : [])];
   return { watchdogs, assignments, assignedWork, ready: Promise.all(workers.map(worker => worker.ready)),

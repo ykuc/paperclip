@@ -3,7 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
-  heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations, companyMemberships,
+  heartbeatRunEvents, issueComments, issueRelations, issues, nativeRunFinalizations, toolInvocations, companyMemberships,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
@@ -222,6 +222,75 @@ suite("fresh-continuation fallback", () => {
     const f = await unfinishedRun({ runtime: "native", errorCode: "runner_new_failure_added_next_week" });
     await settleUnrecoverableExecutions(db);
     await expectOneFreshSuccessor(f);
+  }, 60_000);
+
+  it.each(["technical", "backlog", "question", "approval", "dependency", "manual", "new_decision", "unknown", "malformed_legacy"] as const)(
+    "ready-only recovery distinguishes %s blocks", async cause => {
+      const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation" });
+      const [original] = await db.select().from(agents).where(eq(agents.id, agentId));
+      try {
+        await db.update(agents).set({ runtimeConfig: { readyTasksOnly: true } }).where(eq(agents.id, agentId));
+        if (cause === "backlog") await db.update(issues).set({ status: "backlog" }).where(eq(issues.id, f.issueId));
+        if (cause === "manual") await db.update(issues).set({ unblockDescriptor: { owner: "board", action: "Wait for my decision" } })
+          .where(eq(issues.id, f.issueId));
+        if (cause === "new_decision") await db.update(issues).set({ statusVersion: 5, lastStatusDecisionId: randomUUID() })
+          .where(eq(issues.id, f.issueId));
+        if (cause === "unknown") await db.update(issueRecoveryActions).set({ evidence: { runId: f.runId } })
+          .where(eq(issueRecoveryActions.id, f.actionId!));
+        if (cause === "malformed_legacy") await db.update(issueRecoveryActions)
+          .set({ evidence: { runId: f.runId, legacyCancellationBlock: {} } }).where(eq(issueRecoveryActions.id, f.actionId!));
+        if (cause === "question") await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId,
+          kind: "ask_user_questions", status: "pending", payload: { questions: [] } } as never);
+        if (cause === "approval") {
+          const [approval] = await db.insert(approvals).values({ companyId, type: "approve_ceo_strategy", status: "pending", payload: {} } as never).returning();
+          await db.insert(issueApprovals).values({ companyId, issueId: f.issueId, approvalId: approval!.id } as never);
+        }
+        let dependencyId: string | undefined;
+        if (cause === "dependency") {
+          dependencyId = randomUUID();
+          await db.insert(issues).values({ id: dependencyId, companyId, title: "Required first", status: "todo" });
+          await db.insert(issueRelations).values({ companyId, issueId: dependencyId, relatedIssueId: f.issueId, type: "blocks" });
+        }
+        const result = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" });
+        if (cause === "technical") {
+          expect(result).toMatchObject({ kind: "continued" });
+          expect((await issue(f.issueId)).status).toBe("todo");
+          await expectOneFreshSuccessor(f);
+        } else {
+          expect(result.kind).not.toBe("continued");
+          expect((await issue(f.issueId)).status).toBe(cause === "backlog" ? "backlog" : "blocked");
+          expect(await successors(f.runId)).toHaveLength(0);
+        }
+        if (dependencyId) {
+          await db.update(issues).set({ status: "done" }).where(eq(issues.id, dependencyId));
+          expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+            .toMatchObject({ kind: "continued" });
+          await expectOneFreshSuccessor(f);
+        }
+      } finally {
+        await db.update(agents).set({ runtimeConfig: original.runtimeConfig }).where(eq(agents.id, agentId));
+      }
+    }, 60_000);
+
+  it("preserves a new user-owned hold after technical continuation was recorded", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation" });
+    const [original] = await db.select().from(agents).where(eq(agents.id, agentId));
+    try {
+      await db.update(agents).set({ runtimeConfig: { readyTasksOnly: true } }).where(eq(agents.id, agentId));
+      expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" })).toMatchObject({ kind: "continued" });
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+      const [late] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: f.issueId,
+        kind: "active_run_watchdog", status: "active", ownerType: "user", ownerUserId: userId,
+        cause: "native_continuation_requires_reconciliation", fingerprint: `late-person:${f.runId}`, nextAction: "Wait for answer",
+        evidence: { runId: f.runId, nativeFailureBlock: { runId: f.runId, statusVersion: 4 } } }).returning();
+      expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+        .toMatchObject({ kind: "person_owned" });
+      expect((await issue(f.issueId)).status).toBe("blocked");
+      const [kept] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, late!.id));
+      expect(kept!.status).toBe("active");
+    } finally {
+      await db.update(agents).set({ runtimeConfig: original.runtimeConfig }).where(eq(agents.id, agentId));
+    }
   }, 60_000);
 
   it("creates one successor when two servers call it at once", async () => {

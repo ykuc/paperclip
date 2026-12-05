@@ -151,14 +151,21 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
       // A separate local lease keeps the existing host process checks below.
       if (leases.every(lease => lease.provider !== "local")) continue;
     }
+    let pidReused = false;
     let pidAlive = run.processPid !== null && processMayBeAlive(run.processPid);
     if (pidAlive && run.processStartedAt) {
       // A recycled PID cannot keep an old task blocked. An unreadable identity
       // stays conservative; the original process may still own execution.
       const observed = await readProcessStartedAt(run.processPid!).catch(() => null);
-      if (observed && new Date(observed).getTime() !== run.processStartedAt.getTime()) pidAlive = false;
+      if (observed && new Date(observed).getTime() > run.processStartedAt.getTime()) {
+        pidAlive = false;
+        pidReused = true;
+      }
     }
-    const groupAlive = run.processGroupId !== null && processMayBeAlive(-run.processGroupId);
+    // The kernel cannot reuse a group leader's PID while the old group still
+    // has members. A later leader therefore proves this is another group.
+    const groupReused = pidReused && run.processGroupId === run.processPid;
+    const groupAlive = !groupReused && run.processGroupId !== null && processMayBeAlive(-run.processGroupId);
     if (pidAlive || groupAlive || leaseHeld) {
       return {
         runId: run.id,

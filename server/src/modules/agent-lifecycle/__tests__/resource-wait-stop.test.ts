@@ -43,6 +43,50 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     return { agent, run };
   }
 
+  async function stoppedPreparation(kind: string) {
+    const { agent, run } = await fixture();
+    const bootId = randomUUID();
+    const [changed] = await db.update(heartbeatRuns).set({
+      errorCode: kind === "suppressed" ? "legacy_disposition_repair_suppressed" : "issue_reassigned",
+      executionStage: "settled", controllerLeaseExpiresAt: null, controllerBootId: bootId,
+      usageJson: { accountingProviderWorkStarted: false },
+      controllerProcess: { pid: 2147483647, bootId, hostHash: "f".repeat(32),
+        processStartedAt: "2000-01-01T00:00:00Z" },
+      runnerProfileJson: { adapterDispatch: { adapterType: "pi_local" } },
+      resultJson: kind === "suppressed" ? { freshContinuationSupersededAt: "2000-01-01T00:00:02Z" }
+        : { executionRecovery: { kind: "bootstrap", providerWorkStarted: false,
+          preparationSettledAt: "2000-01-01T00:00:02Z" } },
+    }).where(eq(heartbeatRuns.id, run.id)).returning();
+    return { agent, run: changed };
+  }
+
+  it.each(["suppressed", "bootstrap"])("finishes pause for a settled %s legacy preparation without granting Retry", async kind => {
+    const { agent, run } = await stoppedPreparation(kind);
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+    expect(await canRetryStoppedRun(db, run)).toBe(false);
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(after).toEqual(run);
+  });
+
+  it.each(["adapter.invoke", "provider.event", "source_event"])("retains a suppressed preparation with %s execution evidence", async eventType => {
+    const { agent, run } = await stoppedPreparation("suppressed");
+    await db.insert(heartbeatRunEvents).values({ companyId: run.companyId, agentId: agent.id, runId: run.id,
+      seq: 1, eventType, ...(eventType === "source_event" ? { sourceEventId: "external" } : {}) });
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+  });
+
+  it.each([
+    { usageJson: { budgetDispatch: { handedOffAt: "2000-01-01T00:00:00Z" } } },
+    { usageJson: { accountingProviderWorkStarted: true } },
+    { resultJson: {} }, { executionStage: "dispatching" },
+    { sessionIdAfter: "provider-session" }, { controllerBootId: null },
+    { runnerProfileJson: { adapterDispatch: { adapterType: "pi_local" }, remoteWorkspace: {} } },
+  ])("retains a suppressed preparation with contradictory evidence %j", async patch => {
+    const { agent, run } = await stoppedPreparation("suppressed");
+    await db.update(heartbeatRuns).set(patch).where(eq(heartbeatRuns.id, run.id));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+  });
+
   it.each(["workspace_busy", "ai_connection_busy", "ai_connection_pool_exhausted", "provider_limit_wait"].flatMap(errorCode =>
     ["preparing", "settled"].map(stage => [errorCode, stage])))("finishes a pause after a %s wait at %s", async (errorCode, stage) => {
     const { agent, run } = await fixture(errorCode, stage);

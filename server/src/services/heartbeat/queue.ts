@@ -1,3 +1,4 @@
+import { SERVICE_RESULT_OBSERVATION_KEY, isServiceResultOrigin, serviceResultObservation, verifyServiceResultObservation } from "./service-result-observation.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
@@ -451,6 +452,8 @@ export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<ty
   await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: run.companyId }));
   return true;
 }
+
+const READY_TASK_STATUSES = ["todo", "in_progress", "in_review"];
 
 export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDependencies) {
   const {
@@ -1411,9 +1414,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
     // All ordinary and comment claims use the same company-scoped issue
     // lock. A batch may claim several runs before executeRun tracks any owner.
+    let invalidServiceObservation = false;
     async function lockIssueExecutionClaim(tx: Db) {
       const [owner] = issueId ? await tx.select({
         assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
+        id: issues.id,
+        companyId: issues.companyId,
+        lastStatusDecisionId: issues.lastStatusDecisionId,
+        unblockDescriptor: issues.unblockDescriptor,
+        status: issues.status,
         statusVersion: issues.statusVersion,
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
@@ -1429,6 +1439,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ...(predecessorRunId ? { predecessorRunId } : {}) }, "claimQueuedRun: queued run declined at the issue execution claim");
         return { ownsIssue, blocked: true };
       };
+      // Status is checked under the same issue lock as the execution claim.
+      // An old deferred wake cannot turn backlog or blocked work into runnable work.
+      const serviceObservation = owner && context[SERVICE_RESULT_OBSERVATION_KEY] !== undefined
+        ? await verifyServiceResultObservation(tx, { issue: owner, agentId: run.agentId, runId: run.id,
+            wakeupRequestId: run.wakeupRequestId, context }) : false;
+      if (context[SERVICE_RESULT_OBSERVATION_KEY] !== undefined && !serviceObservation) {
+        invalidServiceObservation = true;
+        return declined("service_result_wait_changed");
+      }
+      if (owner && parseObject(agent.runtimeConfig).readyTasksOnly === true &&
+          !READY_TASK_STATUSES.includes(owner.status) && !serviceObservation) return declined("task_not_ready");
       if (handoff && (handoff.wakeupRequestId !== run.wakeupRequestId || handoff.state === "awaiting_release"))
         return declined("case_handoff_pending");
       if (caseHandoffReceipt) {
@@ -1905,7 +1926,31 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           throw error;
         });
-    if (!claimed) return null;
+    if (!claimed) {
+      if (invalidServiceObservation) {
+        const retire = async () => {
+          const now = new Date();
+          const cancelled = await cancelRunIfStillQueued(run.id, { finishedAt: now,
+            errorCode: "service_result_wait_changed", error: "The service result observation no longer matches the task's current wait." });
+          if (!cancelled) return;
+          await db.transaction(async tx => {
+            if (run.wakeupRequestId) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now,
+              error: "service_result_wait_changed", updatedAt: now }).where(and(
+                eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
+                eq(agentWakeupRequests.runId, run.id), inArray(agentWakeupRequests.status, ["queued", "claimed"])));
+            await notifyStatusCardIssueChange(tx, run.companyId);
+            if (issueId) await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null,
+              executionLockedAt: null, updatedAt: now }).where(and(eq(issues.id, issueId),
+                eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
+          });
+          await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+        };
+        // Promotion must not reacquire an agent start lock held by our caller.
+        if (deferredCancellations) deferredCancellations.push(retire);
+        else await retire();
+      }
+      return null;
+    }
 
     publishLiveEvent({
       companyId: claimed.companyId,
@@ -2786,6 +2831,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       delete payload.queuedCommentInterrupt;
       delete payload.manualUserWake;
       delete payload.taskRetry;
+      delete payload[SERVICE_RESULT_OBSERVATION_KEY];
     }
     if (opts.manualUserWake) {
       if (opts.requestedByActorType !== "user" || !opts.requestedByActorId || opts.failedRunId) {
@@ -2793,6 +2839,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       payload = { ...payload, manualUserWake: true };
     }
+    delete contextSnapshot[SERVICE_RESULT_OBSERVATION_KEY];
+    if (isServiceResultOrigin(opts)) opts = { ...opts, allowRunCoalescing: false };
     const executionReconciliationWake =
       contextSnapshot.source === "execution.reconciled" ||
       opts.idempotencyKey?.startsWith("execution-reconciliation:") === true;
@@ -3806,7 +3854,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               sourceRunId: readNonEmptyString(enrichedContextSnapshot.previousRunId)!,
             })) return { kind: "deferred" as const };
           }
-          const issueStateGuard = opts.issueStateGuard;
+          // Deployment opt-in applies to recovery and manual wakes as well.
+          // A narrower caller guard stays narrower; callers cannot broaden it.
+          const [observationIssue] = isServiceResultOrigin(opts)
+            ? await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))) : [];
+          const observation = observationIssue
+            ? await serviceResultObservation(tx as unknown as Db, observationIssue, agentId) : null;
+          if (observation) enrichedContextSnapshot[SERVICE_RESULT_OBSERVATION_KEY] = observation;
+          const readyOnly = parseObject(agent.runtimeConfig).readyTasksOnly === true;
+          const issueStateGuard = readyOnly
+            ? { ...opts.issueStateGuard, assigneeAgentId: opts.issueStateGuard?.assigneeAgentId ?? agentId,
+                statuses: (opts.issueStateGuard?.statuses ?? [...READY_TASK_STATUSES, ...(observation ? ["blocked"] : [])])
+                  .filter(status => READY_TASK_STATUSES.includes(status) || (observation !== null && status === "blocked")) }
+            : opts.issueStateGuard;
           const activeMonitorRun = issueStateGuard?.monitorNextCheckAt === undefined ? null
             : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.nativeIssueId, issue.id),
@@ -4647,6 +4707,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
 
           if (activeExecutionRun) {
+            // Also covers the legacy-run fallback that discovers an unbound queued run.
+            if (activeExecutionRun.contextSnapshot?.[SERVICE_RESULT_OBSERVATION_KEY] !== undefined)
+              opts = { ...opts, allowRunCoalescing: false };
             // The case ledger owns retry. Do not place its exact receipt in a
             // generic deferred queue that cannot retain handoff authority.
             if (caseRequest) return { kind: "deferred" as const };
@@ -5102,7 +5165,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // A reviewed chat run attests one conversation, so never fold another
     // conversation's reply into it; that reply queues its own run instead.
     const coalescedTargetRun = rawCoalescedTarget &&
-      (hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
+      (rawCoalescedTarget.contextSnapshot?.[SERVICE_RESULT_OBSERVATION_KEY] !== undefined ||
+        hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
         wakeChatConversationsConflict(rawCoalescedTarget.contextSnapshot, enrichedContextSnapshot))
       ? null
       : filterZombieCoalesceTarget(rawCoalescedTarget, liveRunExecutions);

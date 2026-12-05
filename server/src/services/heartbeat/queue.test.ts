@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueApprovals, approvals, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -19,6 +19,9 @@ import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff 
 import { createDurableChatWakeupRequest } from "../durable-chat-wakeup.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { createHeartbeatRunControl } from "./run-control.js";
+import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
+import { createHeartbeatRunState } from "./run-state.js";
+import { createHeartbeatRunPreparation } from "./run-preparation.js";
 import { callbacks as runControlCallbacks } from "./__tests__/run-control-fixtures.js";
 
 import { createHeartbeatQueueTestDependencies as callbacks } from "../../__tests__/helpers/heartbeat-queue.js";
@@ -1338,6 +1341,208 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(await createHeartbeatQueue(db, deps).claimQueuedRun({ ...run, responsibleUserId: "queue-test-user" })).toBeNull();
     expect(deps.cancelRunInternal).not.toHaveBeenCalled();
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0].status).toBe("queued");
+  });
+
+  it.each(["backlog", "blocked"])("ready-only roles retain an old queued %s task until it becomes ready", async status => {
+    const { agent, issue, run } = await fixture("queued");
+    await db.update(issues).set({ status }).where(eq(issues.id, issue.id));
+    const configured = { ...agent, runtimeConfig: { ...agent.runtimeConfig, readyTasksOnly: true } };
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(configured);
+    const queue = createHeartbeatQueue(db, deps);
+    expect(await queue.claimQueuedRun({ ...run, responsibleUserId: "queue-test-user" })).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0])
+      .toMatchObject({ status: "queued", startedAt: null });
+    expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0].status).toBe(status);
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issue.id));
+    expect(await queue.claimQueuedRun({ ...run, responsibleUserId: "queue-test-user" })).toMatchObject({ status: "running" });
+  });
+
+  it.each(["backlog", "blocked"])("ready-only roles reject a new %s wake before creating a run", async status => {
+    const { agent, issue, run } = await fixture("queued");
+    await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    await db.update(issues).set({ status }).where(eq(issues.id, issue.id));
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue({ ...agent, runtimeConfig: { ...agent.runtimeConfig, readyTasksOnly: true } });
+    deps.instanceSettings.getExperimental.mockResolvedValue({} as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
+    expect(await createHeartbeatQueue(db, deps).enqueueWakeup(agent.id, {
+      source: "on_demand", reason: "source_scoped_recovery_action", payload: { issueId: issue.id },
+    })).toBeNull();
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
+    expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0].status).toBe(status);
+  });
+
+  it.each(["user", "system"] as const)("admits a trusted %s service result for the blocked owner without clearing its wait", async actor => {
+    const { agent, issue, run } = await fixture("queued");
+    await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    const descriptor = { owner: { agentId: agent.id }, action: "Inspect new service evidence" };
+    await db.update(issues).set({ status: "blocked", executionRunId: null, responsibleUserId: "queue-test-user", unblockDescriptor: descriptor }).where(eq(issues.id, issue.id));
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue({ ...agent, runtimeConfig: { ...agent.runtimeConfig, readyTasksOnly: true } });
+    deps.instanceSettings.getExperimental.mockResolvedValue({} as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
+    deps.getSchedulingSuppression.mockResolvedValue({ suppressed: true, reason: "task_drain" });
+    deps.getSchedulingSuppression.mockResolvedValueOnce({ suppressed: false, reason: null });
+    const queue = createHeartbeatQueue(db, deps);
+    const admitted = await queue.enqueueWakeup(agent.id, {
+      source: "on_demand", reason: "execution_service_result", payload: { issueId: issue.id },
+      requestedByActorType: actor, requestedByActorId: "queue-test-user", manualUserWake: actor === "user",
+    });
+    expect(admitted).toMatchObject({ status: "queued" });
+    expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0])
+      .toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
+    deps.getSchedulingSuppression.mockResolvedValue({ suppressed: false, reason: null });
+    expect(await queue.claimQueuedRun({ ...admitted!, responsibleUserId: "queue-test-user" })).toMatchObject({ status: "running" });
+    expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0])
+      .toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
+  });
+
+  async function serviceObservationFixture() {
+    const f = await fixture("queued");
+    await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
+    const descriptor = { owner: { agentId: f.agent.id }, action: "Inspect service evidence" };
+    await db.update(issues).set({ status: "blocked", executionRunId: null, unblockDescriptor: descriptor }).where(eq(issues.id, f.issue.id));
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue({ ...f.agent, runtimeConfig: { ...f.agent.runtimeConfig, readyTasksOnly: true } });
+    deps.instanceSettings.getExperimental.mockResolvedValue({} as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
+    deps.getSchedulingSuppression.mockResolvedValue({ suppressed: true, reason: "task_drain" });
+    deps.getSchedulingSuppression.mockResolvedValueOnce({ suppressed: false, reason: null });
+    deps.setWakeupStatus.mockImplementation(async (id, status, patch) => {
+      if (id) await db.update(agentWakeupRequests).set({ ...patch, status }).where(eq(agentWakeupRequests.id, id));
+    });
+    const queue = createHeartbeatQueue(db, deps);
+    const options = { source: "on_demand" as const, reason: "execution_service_result", payload: { issueId: f.issue.id },
+      requestedByActorType: "user" as const, requestedByActorId: "queue-test-user", manualUserWake: true };
+    return { ...f, deps, queue, options, descriptor };
+  }
+
+  async function addServiceObservationGate(f: Awaited<ReturnType<typeof serviceObservationFixture>>, gate: string) {
+    const { company, issue, agent } = f;
+    if (gate === "question") await db.insert(issueThreadInteractions).values({ companyId: company.id, issueId: issue.id,
+      kind: "ask_user_questions", status: "pending", payload: { questions: [] } } as never);
+    if (gate === "approval") {
+      const [approval] = await db.insert(approvals).values({ companyId: company.id, type: "approve_ceo_strategy", status: "pending", payload: {} } as never).returning();
+      await db.insert(issueApprovals).values({ companyId: company.id, issueId: issue.id, approvalId: approval.id } as never);
+    }
+    if (gate === "recovery") await db.insert(issueRecoveryActions).values({ companyId: company.id, sourceIssueId: issue.id,
+      kind: "active_run_watchdog", status: "active", ownerType: "agent", ownerAgentId: agent.id,
+      cause: "native_continuation_requires_reconciliation", fingerprint: randomUUID(), nextAction: "Wait for recovery", evidence: { runId: f.run.id } });
+    if (gate === "new descriptor") await db.update(issues).set({ unblockDescriptor: { owner: { agentId: agent.id }, action: "Wait for another result" } }).where(eq(issues.id, issue.id));
+    if (gate === "human owner") await db.update(issues).set({ unblockDescriptor: { owner: "board", action: "Wait for me" } }).where(eq(issues.id, issue.id));
+    if (gate === "version") {
+      const [current] = await db.select({ version: issues.statusVersion }).from(issues).where(eq(issues.id, issue.id));
+      await db.update(issues).set({ statusVersion: current.version + 1 }).where(eq(issues.id, issue.id));
+    }
+    if (gate === "decision") await db.update(issues).set({ lastStatusDecisionId: randomUUID() }).where(eq(issues.id, issue.id));
+    if (gate === "backlog") await db.update(issues).set({ status: "backlog" }).where(eq(issues.id, issue.id));
+    if (gate === "malformed wait") await db.update(issues).set({ unblockDescriptor: { owner: { agentId: agent.id }, action: "" } }).where(eq(issues.id, issue.id));
+    if (gate === "actor forgery") await db.update(agentWakeupRequests).set({ requestedByActorType: "agent", requestedByActorId: agent.id,
+      payload: sql`${agentWakeupRequests.payload} - 'manualUserWake'` })
+      .where(eq(agentWakeupRequests.reason, "execution_service_result"));
+    if (gate === "receipt cancelled") await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.reason, "execution_service_result"));
+    if (gate === "receipt changed") await db.update(agentWakeupRequests).set({ reason: "other_service_result" })
+      .where(eq(agentWakeupRequests.reason, "execution_service_result"));
+    if (gate === "unassigned") await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, issue.id));
+  }
+
+  it.each(["agent forgery", "unauthenticated origin", "generic prefix", "malformed wait", "question", "approval", "recovery", "human owner", "backlog", "unassigned"])(
+    "does not broaden ready-only admission for a service result with %s", async gate => {
+    const f = await serviceObservationFixture();
+    await addServiceObservationGate(f, gate);
+    const options = gate === "agent forgery" ? { ...f.options, manualUserWake: false, requestedByActorType: "agent" as const,
+      requestedByActorId: f.agent.id, payload: { ...f.options.payload, manualUserWake: true,
+        serviceResultObservation: { statusVersion: f.issue.statusVersion } },
+      contextSnapshot: { serviceResultObservation: { statusVersion: f.issue.statusVersion } } }
+      : gate === "unauthenticated origin" ? { ...f.options, manualUserWake: false }
+      : gate === "generic prefix" ? { ...f.options, reason: "execution_other_result" } : f.options;
+    expect(await f.queue.enqueueWakeup(f.agent.id, options)).toBeNull();
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0].status).toBe(gate === "backlog" ? "backlog" : "blocked");
+  });
+
+  it.each(["question", "approval", "recovery", "new descriptor", "human owner", "version", "decision", "backlog", "unassigned", "actor forgery", "receipt changed", "receipt cancelled", "malformed wait"])(
+    "revalidates a queued service result after late %s", async gate => {
+    const f = await serviceObservationFixture();
+    const admitted = await f.queue.enqueueWakeup(f.agent.id, f.options);
+    expect(admitted).toMatchObject({ status: "queued" });
+    await addServiceObservationGate(f, gate);
+    f.deps.getSchedulingSuppression.mockResolvedValue({ suppressed: false, reason: null });
+    expect(await f.queue.claimQueuedRun({ ...admitted!, responsibleUserId: "queue-test-user" })).toBeNull();
+    expect(f.deps.executeRun).not.toHaveBeenCalled();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, admitted!.id)))[0])
+      .toMatchObject({ status: "cancelled", startedAt: null,
+        ...(gate === "unassigned" || gate === "recovery" ? {} : { errorCode: "service_result_wait_changed" }) });
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0].status).toBe(gate === "backlog" ? "backlog" : "blocked");
+  });
+
+  it("retires a stale service observation so a fresh event can be claimed", async () => {
+    const f = await serviceObservationFixture();
+    const old = await f.queue.enqueueWakeup(f.agent.id, { ...f.options, idempotencyKey: "old-service-event" });
+    expect(old).toMatchObject({ status: "queued" });
+    await db.update(issues).set({ executionRunId: old!.id }).where(eq(issues.id, f.issue.id));
+    await addServiceObservationGate(f, "new descriptor");
+    f.deps.getSchedulingSuppression.mockResolvedValue({ suppressed: false, reason: null });
+    expect(await f.queue.claimQueuedRun({ ...old!, responsibleUserId: "queue-test-user" })).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, old!.id)))[0])
+      .toMatchObject({ status: "cancelled", errorCode: "service_result_wait_changed", startedAt: null });
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, old!.wakeupRequestId!)))[0].status)
+      .toBe("cancelled");
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0].executionRunId).toBeNull();
+    f.deps.getSchedulingSuppression.mockResolvedValue({ suppressed: true, reason: "task_drain" });
+    f.deps.getSchedulingSuppression.mockResolvedValueOnce({ suppressed: false, reason: null });
+    const fresh = await f.queue.enqueueWakeup(f.agent.id, { ...f.options, idempotencyKey: "fresh-service-event" });
+    expect(fresh).toMatchObject({ status: "queued" });
+    f.deps.getSchedulingSuppression.mockResolvedValue({ suppressed: false, reason: null });
+    expect(await f.queue.claimQueuedRun({ ...fresh!, responsibleUserId: "queue-test-user" })).toMatchObject({ status: "running" });
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0])
+      .toMatchObject({ status: "blocked", unblockDescriptor: { owner: { agentId: f.agent.id }, action: "Wait for another result" } });
+  });
+
+  it.each([false, true])("keeps new person input out of a queued service observation (bound=%s)", async bound => {
+    const f = await serviceObservationFixture();
+    const lifecycle = createHeartbeatLifecycle(db, {
+      ...createHeartbeatRunState(db), ...createHeartbeatRunPreparation(db),
+      issuesSvc: { addComment: vi.fn(), listReviewAttention: vi.fn() },
+      recovery: { escalateStrandedAssignedIssue: vi.fn() }, companySkills: { completeTestRunForIssue: vi.fn() },
+      budgets: { getInvocationBlock: vi.fn(async () => null) }, treeControlSvc: { getActivePauseHoldGate: vi.fn(async () => null) },
+      enqueueWakeup: vi.fn(), getCurrentUserRedactionOptions: vi.fn(async () => ({})),
+      getAgentInvokability: vi.fn(async () => ({ invokable: true as const })), emitTerminalAgentTaskRun: vi.fn(), budgetHooks: {},
+    } satisfies HeartbeatLifecycleDependencies);
+    f.deps.setRunStatusFromLive.mockImplementation(lifecycle.setRunStatusFromLive);
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, {
+      resolveResponsibleUserId: async () => "queue-test-user",
+      getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+      resolveSessionBeforeForWakeup: async () => null,
+    }), recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined } });
+    f.deps.releaseIssueExecutionAndPromote.mockImplementation(async (run, options) => {
+      await release({ companyId: run.companyId, runId: run.id, now: new Date(), suppressImmediateRecovery: options?.suppressImmediateRecovery });
+    });
+    await db.insert(authUsers).values({ id: "queue-test-user", name: "Queue user", email: "queue-user@paperclip.test",
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    const old = await f.queue.enqueueWakeup(f.agent.id, f.options);
+    expect(old).toMatchObject({ status: "queued" });
+    await db.update(issues).set({ status: "todo", responsibleUserId: "queue-test-user",
+      executionRunId: bound ? old!.id : null, executionAgentNameKey: bound ? f.agent.name : null }).where(eq(issues.id, f.issue.id));
+    const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+      authorType: "user", authorUserId: "queue-test-user", body: "Please continue with my new input" }).returning();
+    f.deps.getSchedulingSuppression.mockResolvedValueOnce({ suppressed: false, reason: null });
+    await f.queue.enqueueWakeup(f.agent.id, { source: "automation", reason: "issue_commented",
+      payload: { issueId: f.issue.id, commentId: comment.id }, requestedByActorType: "user", requestedByActorId: "queue-test-user" });
+    const [personReceipt] = await db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'commentId' = ${comment.id}`);
+    expect(personReceipt.status).not.toBe("coalesced");
+    expect(personReceipt.runId).not.toBe(old!.id);
+    const [observation] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, old!.id));
+    expect(observation.contextSnapshot?.wakeReason).toBe("execution_service_result");
+    expect(observation.contextSnapshot?.wakeCommentIds).toBeUndefined();
+    f.deps.getSchedulingSuppression.mockResolvedValue({ suppressed: false, reason: null });
+    expect(await f.queue.claimQueuedRun({ ...observation, responsibleUserId: "queue-test-user" })).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, old!.id)))[0].status).toBe("cancelled");
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, personReceipt.id)))[0].status)
+      .not.toBe("cancelled");
+    const personRun = (await db.select().from(heartbeatRuns)).find(candidate => candidate.id !== old!.id
+      && candidate.contextSnapshot?.commentId === comment.id);
+    expect(personRun).toMatchObject({ status: "queued" });
+    expect(personRun!.contextSnapshot?.serviceResultObservation).toBeUndefined();
+    expect(await f.queue.claimQueuedRun({ ...personRun!, responsibleUserId: "queue-test-user" })).toMatchObject({ status: "running" });
   });
 
   it("records the budget that cancelled a queued run at admission", async () => {

@@ -114,6 +114,30 @@ For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUI
 
 When updating `executionPolicy`, you can also send `expectedExecutionPolicy` with the complete policy object from your last task read (or `null` if no policy exists). The server compares this snapshot under the task row lock. If the policy has changed, the update returns `409` with code `execution_policy_changed`. Read the task again before retrying. Snapshot-guarded requests must contain only `executionPolicy` and `expectedExecutionPolicy`. They cannot change task status or ownership, including through a policy transition. Mixed requests return `422` before execution-control side effects. Omit this field to retain the existing update behavior.
 
+### Guarded assignment
+
+To dispatch an issue you just reviewed, send the optional `expectedDispatchSnapshot` with a non-null `assigneeAgentId`. The request must contain exactly these two keys; status, comments, user assignments, and other mutations are rejected with `422` before route effects.
+
+```json
+{
+  "assigneeAgentId": "agent-uuid-or-shortname",
+  "expectedDispatchSnapshot": {
+    "updatedAt": "2026-12-03T12:00:00.000Z",
+    "statusVersion": 3,
+    "title": "Reviewed task title",
+    "description": null,
+    "projectId": null,
+    "parentId": null
+  }
+}
+```
+
+All six snapshot fields are required. Copy their exact values from the issue read: `updatedAt` is an ISO timestamp, `statusVersion` is a nonnegative integer, `title` is a string, `description` is a string or null, and `projectId` and `parentId` are UUIDs or null. Additional snapshot fields are rejected.
+
+Under the issue row lock, the server requires an ordinary issue in `todo`, with no agent or user assignee, no checkout or execution run, no conversation identity, and an exact match for every snapshot field. A mismatch returns `409` with `details.code: "dispatch_snapshot_changed"` without changing the issue. Read and review the issue again before retrying. A successful assignment follows the existing assignment event and wake path; it does not bypass native launch admission.
+
+This compare-and-set locks only the issue row. Linked documents and dependencies are not locked or validated by this snapshot; callers must validate those separately, and launch retains its admission checks. `expectedStatusVersion` remains a separate status-only backlog-to-todo promotion guard and cannot be combined with this request.
+
 ### Update Response
 
 Without a `Prefer` header, a successful update returns the full, updated issue row with two additive fields:

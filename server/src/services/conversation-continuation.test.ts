@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { readProcessStartedAt } from "./hot-restart.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { agents, companies, createDb, heartbeatRuns, issues, issueRecoveryActions, type Db } from "@paperclipai/db";
@@ -59,6 +61,25 @@ describePostgres("execution identity query contracts", () => {
     expect(await getConversationOwnershipBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: legacy.id });
     await db.update(heartbeatRuns).set({ processPid: null }).where(eq(heartbeatRuns.id, legacy.id));
     expect(await getConversationOwnershipBlocker(db, f.companyId, f.issueId)).toBeNull();
+  });
+  it.each([false, true])("does not mistake a recycled process group for the old writer (recycled=%s)", async recycled => {
+    const f = await fixture();
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+    try {
+      await new Promise<void>((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
+      const startedAt = await readProcessStartedAt(child.pid!);
+      expect(startedAt).not.toBeNull();
+      const legacy = await run(f, { issueId: f.issueId }, null, child.pid!);
+      await db.update(heartbeatRuns).set({ processGroupId: child.pid!,
+        processStartedAt: recycled ? new Date("2000-01-01T00:00:00Z") : new Date(startedAt!) })
+        .where(eq(heartbeatRuns.id, legacy.id));
+      const blocker = await getConversationOwnershipBlocker(db, f.companyId, f.issueId);
+      if (recycled) expect(blocker).toBeNull();
+      else expect(blocker).toMatchObject({ runId: legacy.id, cause: "execution_owner_active" });
+    } finally {
+      child.kill("SIGTERM");
+      await new Promise<void>(resolve => { if (child.exitCode !== null || child.signalCode) resolve(); else child.once("exit", () => resolve()); });
+    }
   });
   it("delivers canonical same-company task IDs and keeps malformed IDs private", async () => {
     const f = await fixture(), foreign = await fixture();

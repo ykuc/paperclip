@@ -19,6 +19,17 @@ describe("pi models", () => {
     await expect(listPiModels()).resolves.toEqual([]);
   });
 
+  it("keeps a stdout model catalogue when stderr contains a diagnostic", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "paperclip-pi-models-"));
+    const command = join(directory, "pi");
+    await writeFile(command, "#!/bin/sh\nprintf 'provider  model\\ncursor  test\\n'\nprintf 'catalog warning\\n' >&2\n");
+    await chmod(command, 0o755);
+    try {
+      await expect(ensurePiModelConfiguredAndAvailable({command, model:"cursor/test"}))
+        .resolves.toContainEqual({id:"cursor/test", label:"cursor/test"});
+    } finally { await rm(directory, {recursive:true, force:true}); }
+  });
+
   it("rejects when model is missing", async () => {
     await expect(
       ensurePiModelConfiguredAndAvailable({ model: "" }),

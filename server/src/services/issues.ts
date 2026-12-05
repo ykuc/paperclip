@@ -1,3 +1,4 @@
+import { assertDispatchAssignmentOnly, assertDispatchSnapshot, type DispatchSnapshot } from "./issue-dispatch-snapshot.js";
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
@@ -11674,6 +11675,7 @@ export function issueService(db: Db) {
         workspaceSelectionActor?: AuthorizationActor;
         expectedExecutionPolicy?: typeof issues.$inferInsert.executionPolicy;
         expectedStatusVersion?: number;
+        expectedDispatchSnapshot?: DispatchSnapshot;
         /**
          * The execution lock the caller checked before allowing a status change
          * that releases it. A run holding the lock under the row lock that the
@@ -11773,6 +11775,7 @@ export function issueService(db: Db) {
         workspaceSelectionActor,
         expectedExecutionPolicy,
         expectedStatusVersion,
+        expectedDispatchSnapshot,
         expectedExecutionLock,
         parentDepthPolicy: _parentDepthPolicy,
         expectedParentId: _expectedParentId,
@@ -11785,6 +11788,12 @@ export function issueService(db: Db) {
         nextLabelIds !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined
       )) {
         throw unprocessable("expectedStatusVersion requires a status-only backlog-to-todo promotion");
+      }
+      if (expectedDispatchSnapshot !== undefined) {
+        assertDispatchAssignmentOnly({ ...issueData, expectedDispatchSnapshot });
+        if (nextLabelIds !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined || expectedStatusVersion !== undefined) {
+          throw unprocessable("expectedDispatchSnapshot requires an agent-assignment-only update");
+        }
       }
       // An explicit edit claims the title, even if it keeps the same text.
       if (issueData.title !== undefined) issueData.titleNeedsGeneration = false;
@@ -12048,6 +12057,7 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        if (expectedDispatchSnapshot !== undefined) assertDispatchSnapshot(receiptExisting, expectedDispatchSnapshot);
         if (Object.keys(issueData).length || nextLabelIds !== undefined || blockedByIssueIds !== undefined) await assertAgentInteraction(tx as unknown as Db, {
           companyId: receiptExisting.companyId, actorAgentId, operation: "edit", issueId: id,
           texts: [

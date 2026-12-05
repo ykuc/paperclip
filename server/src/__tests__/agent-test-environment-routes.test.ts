@@ -203,7 +203,7 @@ function loadAppModules() {
   ]);
 }
 
-async function createApp(actor: Record<string, unknown> = {}) {
+async function createApp(actor: Record<string, unknown> = {}, db: unknown = {}) {
   const [{ agentRoutes }, { errorHandler }] = await loadAppModules();
   const app = express();
   app.use(express.json());
@@ -218,7 +218,7 @@ async function createApp(actor: Record<string, unknown> = {}) {
     };
     next();
   });
-  app.use("/api", agentRoutes({} as any));
+  app.use("/api", agentRoutes(db as any));
   app.use(errorHandler);
   return app;
 }
@@ -297,6 +297,46 @@ describe("agent test-environment route", () => {
 
   afterEach(async () => {
     await unregisterTestAdapter("external_test");
+    vi.unstubAllEnvs();
+  });
+
+  it("restores a saved isolated profile's redacted environment before its launch fence", async () => {
+    for (const key of Object.keys(process.env).filter(key => /^(?:LD_|DYLD_|NODE_OPTIONS$|NODE_PATH$|GIT_CONFIG|GIT_SSH|GIT_EXEC_PATH)/.test(key))) vi.stubEnv(key, undefined);
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const adapterConfig = {command:"/trusted/dispatch", cwd:"/trusted/bootstrap", extraArgs:[],
+      env:{PAPERCLIP_DELIVERY_CONFIG:{type:"plain",value:"/trusted/config.json"}}};
+    mockAgentService.getById.mockResolvedValue({id, companyId:"company-1", adapterType:"external_test", adapterConfig,
+      runtimeConfig:{isolatedRuntimeLaunchPolicy:{version:1,command:adapterConfig.command,cwd:adapterConfig.cwd,extraArgs:[]}}});
+    const response = await request(await createApp()).post("/api/companies/company-1/adapters/external_test/test-environment")
+      .send({agentId:id, adapterConfig:{...adapterConfig, env:{PAPERCLIP_DELIVERY_CONFIG:{type:"plain",value:"***REDACTED***"}}}});
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(testEnvironmentSpy).toHaveBeenCalled();
+    testEnvironmentSpy.mockClear();
+    const changed = await request(await createApp()).post("/api/companies/company-1/adapters/external_test/test-environment")
+      .send({agentId:id, adapterConfig:{...adapterConfig, env:{PAPERCLIP_DELIVERY_CONFIG:{type:"plain",value:"/untrusted/config.json"}}}});
+    expect(changed.status).not.toBe(200);
+    expect(testEnvironmentSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("refuses unsupported isolated probe preparation before allocation (managed=%s)", async managed => {
+    for (const key of Object.keys(process.env).filter(key => /^(?:LD_|DYLD_|NODE_OPTIONS$|NODE_PATH$|GIT_CONFIG|GIT_SSH|GIT_EXEC_PATH)/.test(key))) vi.stubEnv(key, undefined);
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const adapterConfig = { command: "/trusted/dispatch", cwd: "/trusted/bootstrap", extraArgs: [] };
+    mockAgentService.getById.mockResolvedValue({ id, companyId: "company-1", adapterType: "external_test", adapterConfig,
+      runtimeConfig: { isolatedRuntimeLaunchPolicy: { version: 1, ...adapterConfig } } });
+    if (managed) mockManagedRuntime("api_key");
+    const response = await request(await createApp()).post("/api/companies/company-1/adapters/external_test/test-environment").send({
+      agentId: id, adapterConfig,
+      ...(managed ? { aiConnection: { provider: "anthropic", method: "api_key", mode: "responsible_user" } }
+        : { environmentId: "11111111-1111-4111-8111-111111111111" }),
+    });
+    mockAgentService.getById.mockResolvedValue(undefined);
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.details?.code).toBe("isolated_runtime_probe_unsupported");
+    expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
+    expect(mockEnvironmentRuntime.realizeWorkspace).not.toHaveBeenCalled();
+    expect(mockPrepareManagedAiRuntime).not.toHaveBeenCalled();
+    expect(testEnvironmentSpy).not.toHaveBeenCalled();
   });
 
   it("tests the saved Cursor API controller without allocating a Computer under managed-only policy", async () => {
@@ -904,7 +944,9 @@ describe("agent test-environment route", () => {
     unregisterServerAdapter("paperclip_runner");
     registerServerAdapter({ ...externalAdapter, type: "paperclip_runner", testEnvironment: nativeProbe });
     try {
-      const app = await createApp();
+      // Managed saved-agent probes now re-read the original profile at their
+      // final fence; mirror the same saved row in this route-only DB fixture.
+      const app = await createApp({}, { select: () => ({ from: () => ({ where: async () => [await mockAgentService.getById(agentId)] }) }) });
       const response = await request(app).post("/api/companies/company-1/adapters/paperclip_runner/test-environment")
         .send({ adapterConfig, aiConnection: binding, agentId });
       expect(response.status, JSON.stringify(response.body)).toBe(200);

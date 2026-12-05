@@ -1,3 +1,4 @@
+import { assertIsolatedRuntimeLaunchPolicy, hasIsolatedRuntimeLaunchPolicy } from "./heartbeat/isolated-runtime-launch-policy.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
@@ -2898,6 +2899,16 @@ export function heartbeatService(
             ...(requestedAiBinding?.mode === "router" ? parseObject(parseObject(context.aiRouterSelection).runtimeConfig) : {}),
           },
         });
+        // Read-only inspection must precede selection: reopening a retained
+        // workspace can itself provision it. Old bindings cannot be replayed.
+        const pinnedExistingWorkspace = Object.hasOwn(parseObject(loadedAgent.runtimeConfig), "isolatedRuntimeLaunchPolicy") && issueRef?.executionWorkspaceId
+          ? await executionWorkspacesSvc.getStoredById(agent.companyId, issueRef.executionWorkspaceId) : null;
+        assertIsolatedRuntimeLaunchPolicy(loadedAgent, sourceWorkspaceConfig, {
+          retainedNativeExecutionInput: parseObject(run.runnerProfileJson).nativeExecutionInput,
+          workspaceMode: requestedExecutionWorkspaceMode,
+          workspaceBindings: [boundSourceWorkspace, pinnedExistingWorkspace],
+          workspaceInputs: [projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings, boundSourceWorkspace],
+        });
         const selection = await timePreparation("environment_selection", () => selectHeartbeatEnvironment(db, {
           run, agent,
           task: { issueRef, issueContext, issueId, context, executionProjectId, workspaceProjectContext, boundSourceWorkspace,
@@ -2952,54 +2963,61 @@ export function heartbeatService(
         environment: workspaceSelection,
         getLatestAgentConfigRevision,
       }));
+      assertIsolatedRuntimeLaunchPolicy(loadedAgent, runtimeConfig, { phase: "final", managedHome: managedAiRuntime?.home });
       let preparedSession = await prepareSession();
-      const prepareWorkspace = () => timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
-        run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
-        task: {
-          issueRef,
-          issueId,
-          wasIssueAssignee: issueContext?.assigneeAgentId === agent.id,
-          context,
-          responsibleUserId,
-          previousSessionParams: preparedSession.previousSessionParams,
-          retryWorkspaceCandidate,
-          workspaceSelection: taskWorkspaceIntentRow?.intent ?? null,
-          freshWorkspace,
-        },
-        policy: {
-          trustPreset,
-          isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
-          effectiveExecutionWorkspaceMode: workspaceSelection.effectiveExecutionWorkspaceMode,
-          requestedExecutionWorkspaceMode,
-          useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
-          nativeChatWorkspaceScope: workspaceSelection.nativeChatWorkspaceScope,
-          projectExecutionWorkspacePolicy,
-          issueExecutionWorkspaceSettings,
-          environmentExecutionWorkspaceSettings,
-          executionPolicy: workspaceSelection.executionPolicy,
-        },
-        environment: workspaceSelection,
-        config: {
-          mergedConfig,
-          configSnapshot,
-          secretManifest,
-          managedAiCredentialIdentity: managedAiRuntime?.identity,
-          runnerTaskResumeSessionId: run.nativeSessionId ?? preparedSession.taskResumeSessionId,
-        },
-        reuse: {
-          ...workspaceSelection,
-          runOptions,
-        },
-        services: {
-          workspaceWorkers: options.pluginWorkerManager,
-          envOrchestrator,
-          executionWorkspacesSvc,
-          workspaceOperationsSvc,
-          resolveWorkspaceForRun,
-          resolveReusedGitWorkspaceAnchor,
-          appendRunEvent,
-        },
-      }));
+      const prepareWorkspace = () => {
+        assertIsolatedRuntimeLaunchPolicy(loadedAgent, runtimeConfig, {
+          phase: "final", managedHome: managedAiRuntime?.home, scratchDir: runScratch?.dir,
+          workspaceBindings: [workspaceSelection.existingExecutionWorkspace, preparedSession.previousSessionParams],
+        });
+        return timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
+          run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
+          task: {
+            issueRef,
+            issueId,
+            wasIssueAssignee: issueContext?.assigneeAgentId === agent.id,
+            context,
+            responsibleUserId,
+            previousSessionParams: preparedSession.previousSessionParams,
+            retryWorkspaceCandidate,
+            workspaceSelection: taskWorkspaceIntentRow?.intent ?? null,
+            freshWorkspace,
+          },
+          policy: {
+            trustPreset,
+            isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
+            effectiveExecutionWorkspaceMode: workspaceSelection.effectiveExecutionWorkspaceMode,
+            requestedExecutionWorkspaceMode,
+            useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
+            nativeChatWorkspaceScope: workspaceSelection.nativeChatWorkspaceScope,
+            projectExecutionWorkspacePolicy,
+            issueExecutionWorkspaceSettings,
+            environmentExecutionWorkspaceSettings,
+            executionPolicy: workspaceSelection.executionPolicy,
+          },
+          environment: workspaceSelection,
+          config: {
+            mergedConfig,
+            configSnapshot,
+            secretManifest,
+            managedAiCredentialIdentity: managedAiRuntime?.identity,
+            runnerTaskResumeSessionId: run.nativeSessionId ?? preparedSession.taskResumeSessionId,
+          },
+          reuse: {
+            ...workspaceSelection,
+            runOptions,
+          },
+          services: {
+            workspaceWorkers: options.pluginWorkerManager,
+            envOrchestrator,
+            executionWorkspacesSvc,
+            workspaceOperationsSvc,
+            resolveWorkspaceForRun,
+            resolveReusedGitWorkspaceAnchor,
+            appendRunEvent,
+          },
+        }));
+      };
       let preparedWorkspace;
       try {
         preparedWorkspace = await prepareWorkspace();
@@ -3249,7 +3267,12 @@ export function heartbeatService(
       if (issueId && (!executionTarget || executionTarget.kind === "local")) {
         await recordLegacyCaseHandoffCleanupIntent(db, { runId: run.id, issueId, controllerBootId: legacyControllerBootId, scratch: runScratch });
       }
-      const gitExecutionEnv = await timePreparation("github_environment", () => prepareGitHubExecutionEnvironment({
+      const isolatedDispatcher = hasIsolatedRuntimeLaunchPolicy(loadedAgent);
+      // The opted-in dispatcher owns bounded publication. Do not stage host
+      // credential helpers, Git settings or shell launchers for its child.
+      const gitExecutionEnv = isolatedDispatcher ? Object.fromEntries(
+        Object.entries(parseObject(runtimeConfig.env)).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+      ) : await timePreparation("github_environment", () => prepareGitHubExecutionEnvironment({
         target: executionTarget,
         cwd: executionWorkspace.cwd,
         env: Object.fromEntries(
@@ -3267,7 +3290,7 @@ export function heartbeatService(
       runtimeConfig = { ...runtimeConfig, env: gitExecutionEnv };
       for (const key of MANAGED_GITHUB_TOKEN_KEYS) secretKeys.add(key);
       context.githubAuthenticationMode = useHostGitHub ? "host" : "managed";
-      if (!useHostGitHub && !providerApiPlacement) {
+      if (!isolatedDispatcher && !useHostGitHub && !providerApiPlacement) {
         const githubLaunchers = await timePreparation("github_launchers", () => prepareHeartbeatGitHubLaunchers({
           native: agent.adapterType === "paperclip_runner",
           githubConfigured: githubSelection.configured,
@@ -3530,7 +3553,11 @@ export function heartbeatService(
           const logEntry = formatRuntimeWorkspaceWarningLog(warning);
           await onLog(logEntry.stream, logEntry.chunk);
         }
-        await timePreparation("workspace_validation", () => assertGitSensitiveAdapterWorkspaceValid({
+        // An opted-in command is a fenced dispatcher, not the model's cwd.
+        // Its actual repository lives in the deployment-owned runtime; inspect
+        // the bootstrap launch pins here rather than requiring host Git files.
+        assertIsolatedRuntimeLaunchPolicy(loadedAgent, runtimeConfig, { phase: "final", managedHome: managedAiRuntime?.home, scratchDir: runScratch?.dir });
+        if (!isolatedDispatcher) await timePreparation("workspace_validation", () => assertGitSensitiveAdapterWorkspaceValid({
           adapterType: agent.adapterType,
           agentId: agent.id,
           issue: issueRef
@@ -3609,6 +3636,7 @@ export function heartbeatService(
         const hasInstructionFilesystem = nativeRuntimeResolution.kind !== "native"
           ? adapter.supportsInstructionsBundle === true
           : nativeRuntimeHasInstructionFilesystem(nativeRuntimeResolution.profile.backend);
+        assertIsolatedRuntimeLaunchPolicy(loadedAgent, runtimeConfig, { phase: "final", managedHome: managedAiRuntime?.home, scratchDir: runScratch?.dir });
         const runtimeSelection = await prepareAndSelectHeartbeatRuntime(db, {
           run,
           agent,
@@ -3689,6 +3717,7 @@ export function heartbeatService(
         if (!runtimeSelection.selected) return;
         const { nativeExecution, nativeRunnerInstanceId, getNativeFreshSessionHandoff } = runtimeSelection;
         nativeWorkspaceSync = runtimeSelection.nativeWorkspaceSync;
+        assertIsolatedRuntimeLaunchPolicy(loadedAgent, runtimeConfig, { phase: "final", managedHome: managedAiRuntime?.home, scratchDir: runScratch?.dir });
         const execution = await measureRunPhase("execution.runtime", () => executeHeartbeatRuntime(db, {
           run, agent, options,
           task: {
