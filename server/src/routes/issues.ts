@@ -1,4 +1,3 @@
-import { assertDispatchAssignmentOnly, assertDispatchSnapshot } from "../services/issue-dispatch-snapshot.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -15340,7 +15339,6 @@ export function issueRoutes(
   router.patch(
     "/issues/:id",
     (req, _res, next) => {
-      if (req.body?.expectedDispatchSnapshot !== undefined) assertDispatchAssignmentOnly(req.body);
       if (req.body?.expectedStatusVersion !== undefined && (
         req.body.status !== "todo" ||
         Object.keys(req.body).some(key => key !== "status" && key !== "expectedStatusVersion")
@@ -15368,7 +15366,6 @@ export function issueRoutes(
       );
       if (!existing) return;
       if (!(await assertIssueReadAllowed(req, res, existing))) return;
-      if (req.body.expectedDispatchSnapshot !== undefined) assertDispatchSnapshot(existing, req.body.expectedDispatchSnapshot);
       const nativeStageApproval = await assertNativeRunKeepsOwnExecutionLock(req, existing, req.body.status, { allowStageApproval: true });
       if (req.body.expectedStatusVersion !== undefined && (
         existing.statusVersion !== req.body.expectedStatusVersion || existing.status !== "backlog"
@@ -15463,7 +15460,6 @@ export function issueRoutes(
         hiddenAt: hiddenAtRaw,
         expectedExecutionPolicy,
         expectedStatusVersion,
-        expectedDispatchSnapshot,
         onBehalfOfUserId: _requestedOnBehalfOfUserId,
         ...updateFields
       } = req.body;
@@ -15990,7 +15986,7 @@ export function issueRoutes(
         req.body.executionPolicy !== undefined && monitorChanged,
       );
 
-      const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined || expectedDispatchSnapshot !== undefined
+      const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
         ? { patch: {} }
         : applyIssueExecutionPolicyTransition({
         issue: existing,
@@ -16562,7 +16558,6 @@ export function issueRoutes(
             ? existing.executionPolicy ?? null
             : expectedExecutionPolicy,
         expectedStatusVersion,
-        expectedDispatchSnapshot,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,

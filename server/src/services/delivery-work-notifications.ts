@@ -24,7 +24,6 @@ export const DELIVERY_QUEUES = {
   nativeStatusWakeIntents: "native-status-wake-intents",
   orphanBlockers: "orphan-blockers",
   activeRecoveryActions: "active-recovery-actions",
-  initialDispatch: "initial-dispatch",
   strandedAssignments: "stranded-assignments",
   assignedWorkInvariant: "assigned-work-invariant",
   resolvedDependencies: "resolved-dependencies",

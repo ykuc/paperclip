@@ -112,27 +112,6 @@ queued task's parent chain by the `(company_id, id)` unique index and stopping
 at the first person-created task (at most 32 levels). It runs only when the
 agent has more than one queued run.
 
-## Service result observations
-
-The exact `execution_service_result` wake lets an authenticated board user or
-internal system service notify the current owner of a blocked task or parked
-backlog work, including when `readyTasksOnly` is enabled. It does not promote
-the task or clear its `unblockDescriptor`. Other `execution_` reasons do not receive this exception.
-
-A blocked task requires an agent-owned wait; a backlog task must have a strictly
-null descriptor. Neither path allows a user assignee, pending human interaction,
-approval or active recovery. The queue stores its own status version, decision
-and descriptor snapshot. Claim checks the persisted wake's actor and exact
-snapshot again under the task lock; a new wait or owner retires the queued
-observation and releases only its own execution binding. Other events never
-coalesce into an observation, so retiring it cannot discard new person input.
-Dependency, budget, pause, cleanup and execution ownership gates still apply.
-The assignee must inspect the service result and current blockers before taking
-its normal authorized next action. The notification grants no new tool access
-and supplies no evidence that a blocked condition is resolved or parked work
-is ready to execute. A backlog observation retains its status and descriptor;
-the owner must still take its normal authorized checkout/repair action.
-
 ## Run history authorization reads
 
 Run history reuses the authorization service's batch read API for distinct task

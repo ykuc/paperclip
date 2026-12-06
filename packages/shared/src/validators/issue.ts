@@ -1086,14 +1086,6 @@ export const updateIssueSchema = objectWithoutDefaults(
   .partial()
   .extend({
     expectedStatusVersion: z.number().int().nonnegative().optional(),
-    expectedDispatchSnapshot: z.object({
-      updatedAt: z.string().datetime(),
-      statusVersion: z.number().int().nonnegative(),
-      title: z.string(),
-      description: z.string().nullable(),
-      projectId: z.string().uuid().nullable(),
-      parentId: z.string().uuid().nullable(),
-    }).strict().optional(),
     /** Reject a policy write if the policy changed after the caller read it. */
     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
     requestDepth: issueRequestDepthInputSchema.optional(),
