@@ -3,6 +3,19 @@ import type { AdapterModel } from "@paperclipai/adapter-utils";
 import { asString, runChildProcess, sanitizeInheritedPaperclipEnv } from "@paperclipai/adapter-utils/server-utils";
 
 const MODELS_CACHE_TTL_MS = 60_000;
+const DEFAULT_LIST_MODELS_TIMEOUT_SEC = 45;
+
+export function resolveListModelsTimeoutSec(): number {
+  const raw = process.env.PAPERCLIP_PI_LIST_MODELS_TIMEOUT_SEC;
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return DEFAULT_LIST_MODELS_TIMEOUT_SEC;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 5 || parsed > 300) {
+    return DEFAULT_LIST_MODELS_TIMEOUT_SEC;
+  }
+  return Math.floor(parsed);
+}
 
 function firstNonEmptyLine(text: string): string {
   return (
@@ -117,7 +130,7 @@ export async function discoverPiModels(input: {
     {
       cwd,
       env: runtimeEnv,
-      timeoutSec: 20,
+      timeoutSec: resolveListModelsTimeoutSec(),
       graceSec: 3,
       onLog: async () => {},
     },

@@ -6,12 +6,30 @@ import {
   ensurePiModelConfiguredAndAvailable,
   listPiModels,
   resetPiModelsCacheForTests,
+  resolveListModelsTimeoutSec,
 } from "./models.js";
 
 describe("pi models", () => {
   afterEach(() => {
     delete process.env.PAPERCLIP_PI_COMMAND;
+    delete process.env.PAPERCLIP_PI_LIST_MODELS_TIMEOUT_SEC;
     resetPiModelsCacheForTests();
+  });
+
+  it("uses default list-models timeout when env is unset", () => {
+    expect(resolveListModelsTimeoutSec()).toBe(45);
+  });
+
+  it("reads list-models timeout from PAPERCLIP_PI_LIST_MODELS_TIMEOUT_SEC", () => {
+    process.env.PAPERCLIP_PI_LIST_MODELS_TIMEOUT_SEC = "90";
+    expect(resolveListModelsTimeoutSec()).toBe(90);
+  });
+
+  it("falls back when list-models timeout env is invalid", () => {
+    process.env.PAPERCLIP_PI_LIST_MODELS_TIMEOUT_SEC = "not-a-number";
+    expect(resolveListModelsTimeoutSec()).toBe(45);
+    process.env.PAPERCLIP_PI_LIST_MODELS_TIMEOUT_SEC = "2";
+    expect(resolveListModelsTimeoutSec()).toBe(45);
   });
 
   it("returns an empty list when discovery command is unavailable", async () => {
