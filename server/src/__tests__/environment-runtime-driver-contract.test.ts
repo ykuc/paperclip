@@ -1,8 +1,10 @@
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import {
   buildSshEnvLabFixtureConfig,
@@ -27,6 +29,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
+import * as sshScopes from "@paperclipai/adapter-utils/ssh-process-scope";
+import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
+import { nextEnvironmentCleanupAt } from "../services/environment-cleanup-state.js";
 import { hasPendingRunCleanup } from "../services/execution-blocker.js";
 import { secretService } from "../services/secrets.js";
 
@@ -200,6 +205,87 @@ describeEmbeddedPostgres("environment runtime driver contract", () => {
     expect(released[0]?.lease.releasedAt).not.toBeNull();
     expect(await hasPendingRunCleanup(db, companyId, runId)).toBe(false);
   });
+
+  it.each((process.env.PAPERCLIP_SSH_SCOPE_DOCKER_IMAGE ? [false, true] : [false]).flatMap(linux => ["release", "destroy"].flatMap(action => ["retry", "recovery"].map(route => ({ linux, action, route })))))("recovers disposal after release persisted its sealed stop receipt ($linux/$action/$route)", async ({ linux, action, route }) => {
+    const container = `paperclip-disposal-${randomUUID()}`;
+    const docker = async (...args: string[]) => await promisify(execFile)("docker", args, { timeout: 20_000, maxBuffer: 1024 * 1024 });
+    const operation = async (mode: string, value: unknown) => (await docker("exec", container, "/usr/bin/python3", "-I", "-c", sshScopes.SSH_PROCESS_SCOPE_PROGRAM, mode, JSON.stringify(value))).stdout.trim();
+    const alive = async (pid: number) => (await docker("exec", container, "/usr/bin/python3", "-c", "import os,sys; f='/proc/'+sys.argv[1]+'/stat'; print(os.path.exists(f) and open(f).read().rsplit(')',1)[1].split()[0]!='Z')", String(pid))).stdout.trim() === "True";
+    const clients: Array<ReturnType<typeof spawn>> = [];
+    let b: sshScopes.SshProcessScope | null = null;
+    let bpid = 0, apid = 0;
+    let linuxStarted = false;
+    let restoreStop = () => {};
+    const launch = async (scope: sshScopes.SshProcessScope) => {
+      const child = spawn("docker", ["exec", "-i", container, "/usr/bin/python3", "-I", "-c", sshScopes.SSH_PROCESS_SCOPE_PROGRAM, "client", JSON.stringify({ ...scope, argv: ["/usr/bin/python3", "-u", "-c", "import os,time; print(os.getpid(),flush=True); time.sleep(200)"], env: {} })]);
+      clients.push(child); child.stdin!.end(); child.stderr!.resume();
+      return await new Promise<number>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("scope client readiness timed out")), 10_000);
+        child.stdout!.once("data", data => { clearTimeout(timeout); resolve(Number(String(data).trim())); });
+        child.once("error", error => { clearTimeout(timeout); reject(error); });
+        child.once("close", () => { clearTimeout(timeout); reject(new Error("scope client ended before readiness")); });
+      });
+    };
+    const { companyId, environment, runId } = await seedEnvironment({ driver: "ssh", config: {
+      host: "scope.invalid", port: 22, username: "node", remoteWorkspacePath: "/tmp",
+    } });
+    const svc = environmentService(db);
+    const lease = await svc.acquireLease({ companyId, environmentId: environment.id, heartbeatRunId: runId,
+      provider: "ssh", providerLeaseId: "ssh://node@scope.invalid:22/tmp", metadata: {
+        driver: "ssh", host: "scope.invalid", port: 22, username: "node", remoteCwd: "/tmp",
+        preparedSshWorktree: { logicalTaskId: "task" },
+      } });
+    let scope: sshScopes.SshProcessScope = { version: 1, pid: 42, startTime: "123", bootId: "boot", uid: 1000,
+      cwd: "/tmp", token: "a".repeat(64), leaseId: lease.id, runId };
+    try {
+      if (linux) {
+        await docker("run", "--rm", "-d", "--name", container, "--network", "none", "--user", "node", "--entrypoint", "/bin/sleep", process.env.PAPERCLIP_SSH_SCOPE_DOCKER_IMAGE!, "300");
+        linuxStarted = true;
+        scope = JSON.parse(await operation("prepare", { ...scope, token: "a".repeat(64) }));
+        b = JSON.parse(await operation("prepare", { ...scope, token: "b".repeat(64), leaseId: randomUUID(), runId: randomUUID() }));
+        apid = await launch(scope); bpid = await launch(b!);
+      }
+      await svc.updateLeaseMetadata(lease.id, { ...lease.metadata, sshProcessScope: scope,
+        remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" }) });
+      let fail = true;
+      const stop = vi.spyOn(sshScopes, "stopSshProcessScope").mockImplementation(async (_config, _scope, _grace, mode) => {
+        if (mode === "dispose") {
+          expect((await svc.getLeaseById(lease.id))?.metadata?.remoteExecutionTermination).toMatchObject({ sshScopeState: "sealed" });
+          if (fail) throw new Error("lost disposal transport");
+        }
+        if (linux) await operation(mode ?? "stop", _scope);
+      });
+      restoreStop = () => stop.mockRestore();
+      const runtime = environmentRuntimeService(db);
+      expect(await runtime.releaseRunLeases(runId, "released", undefined, action === "destroy" ? "destroy" : undefined)).toHaveLength(1);
+      let saved = (await svc.getLeaseById(lease.id))!;
+      expect(saved).toMatchObject({ status: "released", cleanupStatus: "success", metadata: {
+        remoteExecutionTermination: { state: "stopped", sshScopeState: "sealed", sshScopeDisposal: "pending" },
+      } });
+      expect(await nextEnvironmentCleanupAt(db)).not.toBeNull();
+      if (linux) { expect(await alive(apid)).toBe(false); expect(await alive(scope.pid)).toBe(true); expect(await alive(bpid)).toBe(true); }
+      fail = false;
+      // A fresh runtime proves recovery reads durable released rows, not memory.
+      if (route === "recovery") await environmentRuntimeService(db).flushDeferredOrphanCleanups();
+      else expect(await environmentRuntimeService(db).releaseRunLeases(runId, "released", undefined, action === "destroy" ? "destroy" : undefined)).toHaveLength(1);
+      saved = (await svc.getLeaseById(lease.id))!;
+      expect(saved.metadata?.remoteExecutionTermination).toMatchObject({ sshScopeState: "sealed", sshScopeDisposal: "complete" });
+      expect(await nextEnvironmentCleanupAt(db)).toBeNull();
+      if (linux) {
+        expect(await alive(scope.pid)).toBe(false); expect(await alive(bpid)).toBe(true);
+        expect(await operation("dispose", scope)).toBe("stopped");
+        await expect(operation("dispose", { ...b, startTime: String(BigInt(b!.startTime) + 1n) })).rejects.toThrow();
+        expect(await alive(bpid)).toBe(true);
+      }
+      const calls = stop.mock.calls.length;
+      await runtime.releaseRunLeases(runId);
+      await runtime.flushDeferredOrphanCleanups();
+      expect(stop.mock.calls).toHaveLength(calls);
+    } finally {
+      restoreStop();
+      if (linuxStarted) { await docker("rm", "--force", container); await Promise.all(clients.map(child => new Promise<void>(resolve => { if (child.exitCode !== null) resolve(); else child.once("close", () => resolve()); }))); }
+    }
+  }, 60_000);
 
   async function runContract(testCase: RuntimeContractCase) {
     const cleanup = await testCase.setup?.();

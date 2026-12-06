@@ -4515,6 +4515,16 @@ export function heartbeatService(
           logger.error({ err, runId: run.id }, "failed to settle explicit continuation after cleanup");
         });
       }
+      if (latestRun?.runtimeMode === "legacy" && caseHandoffCleanupSettled && isHeartbeatRunTerminalStatus(latestRun.status)) {
+        // A configured stage is durable successor work owned by the task's new
+        // participant. Use the existing locked release drain after actual cleanup.
+        const [stageWait] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,executionStageObligation,sourceRunId}' = ${run.id}`,
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${String(latestRun.contextSnapshot?.issueId)}`,
+        )).limit(1);
+        if (stageWait) await releaseIssueExecutionAndPromote(latestRun, { suppressImmediateRecovery: true, resumeStrandedQueue: true });
+      }
       if (latestRun?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(latestRun.status)) {
         const [pending] = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
           eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),

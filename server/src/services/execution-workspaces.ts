@@ -1552,6 +1552,14 @@ async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
 export async function releaseAncestorWorkspaceBinding(tx: DbTransaction, input: { companyId: string; issueId: string; runId?: string }) {
   const [task] = await tx.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId))).for("update");
   if (!task?.executionWorkspaceId || task.workspacePendingSelection) return false;
+  const explicit = task.workspaceSelection;
+  if (explicit?.version === 1 && (explicit.source === "explicit" || explicit.source === "channel") &&
+      explicit.selection.kind === "existing" && explicit.selection.workspaceId === task.executionWorkspaceId) {
+    // The native selection was authorized and applied under this task's
+    // binding revision. Only repair old implicit/legacy ancestor inheritance;
+    // do not undo a saved existing-workspace choice immediately after applying it.
+    return false;
+  }
   if (!await bindsRelativesExecutionWorkspace(tx, { companyId: input.companyId, executionWorkspaceId: task.executionWorkspaceId, task })) {
     return false;
   }

@@ -4,6 +4,8 @@ import { hasDeferredEnvironmentCleanup } from "./environment-cleanup-notificatio
 import { nextAbandonedWorkspaceFileHoldExpiryAt } from "./remote-workspace-abandoned-files-hold.js";
 import { nextWarmSandboxStopAt } from "./warm-sandbox-expiry.js";
 
+import { pendingPreparedSshDisposalCondition } from "./ssh-prepared-task-workspace.js";
+
 export const ENVIRONMENT_CLEANUP_RETRY_MS = 5 * 60_000;
 
 // Escalate and slow cleanup after this many attempts; never abandon a live lease.
@@ -82,7 +84,7 @@ export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_C
   const [row] = await db.select({ next: sql<string | null>`min(case when ${recoveredCleanupFirstAttemptSql()}
     then ${pendingCleanupDeadlineSql()} else greatest(
     extract(epoch from ${environmentLeases.updatedAt}) * 1000 + ${backoffMs},
-    ${pendingCleanupDeadlineSql()}) end)` }).from(environmentLeases).where(eq(environmentLeases.status, "pending_cleanup"));
+    ${pendingCleanupDeadlineSql()}) end)` }).from(environmentLeases).where(or(eq(environmentLeases.status, "pending_cleanup"), pendingPreparedSshDisposalCondition()));
   const [creation] = await db.select({ next: sql<string | null>`min(extract(epoch from ${sandboxCreationOperations.nextAttemptAt}) * 1000)` })
     .from(sandboxCreationOperations).where(recoverableSandboxCreationCondition());
   const expiry = await nextAbandonedWorkspaceFileHoldExpiryAt(db);

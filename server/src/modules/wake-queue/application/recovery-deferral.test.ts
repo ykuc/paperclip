@@ -46,3 +46,20 @@ describe("wake recovery deferral", () => {
     expect(f.insertDeferred).not.toHaveBeenCalled();
   });
 });
+
+it("persists a verified stage obligation through the existing deferred receipt path", async () => {
+  const proof = { version: 1, stageId: "stage", decisionId: "decision", round: 1 };
+  const store = { updateWait: vi.fn(), insertDeferred: vi.fn(), recordWait: vi.fn(), readExecutionStageObligation: vi.fn(async () => proof) };
+  const defer = createWakeRecoveryDeferral("issue", false, store);
+  await defer({ ...input, contextSnapshot: { wakeReason: "execution_approval_requested" } });
+  expect(store.insertDeferred).toHaveBeenCalledOnce();
+  expect(store.insertDeferred.mock.calls[0]?.[0].payload._paperclipWakeContext.executionStageObligation).toEqual(proof);
+  expect(store.recordWait).not.toHaveBeenCalled();
+});
+
+it("preserves ordinary saved comments even when their user context looks like a stage", async () => {
+  const store = { updateWait: vi.fn(), insertDeferred: vi.fn(), recordWait: vi.fn(), readExecutionStageObligation: vi.fn() };
+  await createWakeRecoveryDeferral("issue", false, store)({ ...input, commentId: "comment", contextSnapshot: { source: "issue.execution_stage", wakeReason: "execution_approval_requested", executionStageObligation: { version: 1 } } });
+  expect(store.readExecutionStageObligation).not.toHaveBeenCalled();
+  expect(store.insertDeferred).toHaveBeenCalledOnce();
+});

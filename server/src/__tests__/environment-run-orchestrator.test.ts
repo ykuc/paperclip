@@ -9,6 +9,7 @@ import * as remoteWorkspaces from "../services/remote-workspaces.js";
 // ---------------------------------------------------------------------------
 
 const mockResolveEnvironmentExecutionTarget = vi.hoisted(() => vi.fn());
+const mockResolveEnvironmentExecutionTransport = vi.hoisted(() => vi.fn().mockResolvedValue(null));
 const mockAdapterExecutionTargetToRemoteSpec = vi.hoisted(() => vi.fn());
 const mockBuildWorkspaceRealizationRequest = vi.hoisted(() => vi.fn());
 const mockUpdateLeaseMetadata = vi.hoisted(() => vi.fn());
@@ -21,7 +22,7 @@ const mockGetLease = vi.hoisted(() => vi.fn());
 
 vi.mock("../services/environment-execution-target.js", () => ({
   resolveEnvironmentExecutionTarget: mockResolveEnvironmentExecutionTarget,
-  resolveEnvironmentExecutionTransport: vi.fn().mockResolvedValue(null),
+  resolveEnvironmentExecutionTransport: mockResolveEnvironmentExecutionTransport,
 }));
 
 vi.mock("@paperclipai/adapter-utils/execution-target", () => ({
@@ -1295,5 +1296,21 @@ describe("live remote runner lease reattachment", () => {
       ...input, adapterType: "codex_local", reattachRemoteLease: { kind: "plugin_task", leaseId: lease.id },
     })).rejects.toThrow(new Error("native_remote_recovery_lease_mismatch: stage=environment_acquire field=adapter_type"));
     expect(runtime.acquireRunLease).not.toHaveBeenCalled();
+  });
+});
+
+describe("native SSH acquired lease transport authority", () => {
+  it("forwards the exact acquired lease and id before transport projection", async () => {
+    const environment = makeEnvironment("ssh");
+    const lease = makeLease({ provider: "ssh", metadata: { preparedSshWorktree: { logicalTaskId: "task" } } });
+    mockGetEnvironment.mockResolvedValue(environment);
+    mockResolveEnvironmentExecutionTransport.mockImplementation(async input => {
+      if (input.leaseId !== lease.id || input.lease !== lease) throw new Error("Prepared SSH scope lease identity missing");
+      return { host: "fixture" };
+    });
+    const runtime = makeMockRuntime({ acquireRunLease: vi.fn(async () => ({ environment, lease, leaseContext: { executionWorkspaceId: null, executionWorkspaceMode: null } })) });
+    try {
+      await expect(environmentRunOrchestrator({} as never, { environmentRuntime: runtime }).acquireForRun({ companyId: "company-1", selectedEnvironmentId: environment.id, localEnvironmentId: "local", adapterType: "pi_local", issueId: "task-1", heartbeatRunId: "run-1", agentId: "agent-1", persistedExecutionWorkspace: null, executionWorkspaceSettings: null })).resolves.toMatchObject({ lease });
+    } finally { mockResolveEnvironmentExecutionTransport.mockResolvedValue(null); }
   });
 });

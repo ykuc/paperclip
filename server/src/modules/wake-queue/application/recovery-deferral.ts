@@ -11,6 +11,7 @@ type DeferralCondition = { recoveryActionId: string | null; reason: string; mess
 type ReceiptSeed = WakeReceiptSeed & Partial<DurableWakeAdmissionReceipt>;
 
 export type WakeRecoveryDeferralStore<Publication> = {
+  readExecutionStageObligation?(input: { request: ReceiptSeed; contextSnapshot: Record<string, unknown> }): Promise<Record<string, unknown> | null>;
   updateWait(input: { requestId: string; agentId: string; condition: DeferralCondition; publications: Publication[] }): Promise<boolean>;
   insertDeferred(request: ReceiptSeed): Promise<void>;
   recordWait(input: { request: ReceiptSeed; condition: DeferralCondition; nextAction: string; coalesce: boolean }): Promise<void>;
@@ -37,8 +38,11 @@ export function createWakeRecoveryDeferral<Publication>(
       const saved = await store.updateWait({ requestId: existingRequestId, agentId: request.agentId, condition, publications });
       return saved ? { kind: "deferred", admitted: true } : { kind: "deferred" };
     }
-    if (durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
-      readNonEmptyString(contextSnapshot.nativeStatusWakeIntentId)) {
+    const otherSavedWork = durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
+      readNonEmptyString(contextSnapshot.nativeStatusWakeIntentId);
+    const executionStageObligation = otherSavedWork ? null : await store.readExecutionStageObligation?.({ request, contextSnapshot });
+    if (executionStageObligation) contextSnapshot = { ...contextSnapshot, executionStageObligation };
+    if (executionStageObligation || otherSavedWork) {
       const commentIds = [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), ...(commentId ? [commentId] : [])])];
       await store.insertDeferred({
         ...request,

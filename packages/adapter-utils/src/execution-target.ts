@@ -1,3 +1,4 @@
+import { parseSshProcessScope, sshProcessScopeInvocation, stopSshProcessScope, type SshProcessScope } from "./ssh-process-scope.js";
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
@@ -75,7 +76,7 @@ import {
   type DuplexObservabilityRecorder,
   type Http2TelemetryEventName,
 } from "./duplex-observability.js";
-import { createSshCommandManagedRuntimeRunner, parseSshRemoteExecutionSpec, runSshCommand, shellQuote } from "./ssh.js";
+import { buildSshSpawnTarget, createSshCommandManagedRuntimeRunner, parseSshRemoteExecutionSpec, runSshCommand, shellQuote } from "./ssh.js";
 import {
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
@@ -140,6 +141,7 @@ export interface AdapterLocalExecutionTarget extends AdapterExecutionTargetWorks
 }
 
 export interface AdapterSshExecutionTarget extends AdapterExecutionTargetWorkspaceMetadata {
+  sshProcessScope?: SshProcessScope | null;
   kind: "remote";
   transport: "ssh";
   environmentId?: string | null;
@@ -973,6 +975,40 @@ export async function runAdapterExecutionTargetProcess(
     }
   }
 
+  if (target?.kind === "remote" && target.transport === "ssh" && target.sshProcessScope) {
+    const scope = parseSshProcessScope(target.sshProcessScope);
+    if (!scope || scope.leaseId !== target.leaseId) {
+      throw new Error("Invalid SSH process scope lease authority.");
+    }
+    if (scope.cwd !== target.remoteCwd) {
+      throw new Error("Invalid SSH process scope workspace authority.");
+    }
+    // runId also names session-level preparation subprocesses. It is a local
+    // cancellation key, not heartbeat authority; the host-pinned lease scope's
+    // runId remains the launch protocol identity.
+
+    const invocation = sshProcessScopeInvocation(scope, command, args, sanitizeRemoteExecutionEnv(options.env));
+    const spawn = await buildSshSpawnTarget({ spec: target.spec, ...invocation, env: {}, sourceProfiles: false });
+    try {
+      const result = await runChildProcess(runId, spawn.command, spawn.args, {
+        cwd: process.cwd(), env: {}, stdin: spawn.stdinPrefix + (options.stdin ?? ""),
+        timeoutSec: options.timeoutSec, graceSec: options.graceSec,
+        onLog: options.onLog, onSpawn: options.onSpawn, terminalResultCleanup: options.terminalResultCleanup,
+      });
+      await stopSshProcessScope(target.spec, scope, options.graceSec, "drain");
+      options.onProcessStopped?.();
+      return result;
+    } catch (error) {
+      // A client launch/transport failure is uncertain until the pinned remote
+      // scope is inspected and stopped. A failed stop keeps the native lease held.
+      await stopSshProcessScope(target.spec, scope, options.graceSec, "drain");
+      options.onProcessStopped?.();
+      throw error;
+    } finally {
+      await spawn.cleanup();
+    }
+  }
+
   const env =
     target?.kind === "remote" && target.transport === "ssh"
       ? sanitizeRemoteExecutionEnv(options.env)
@@ -1006,6 +1042,12 @@ export async function runAdapterExecutionTargetShellCommand(
   options: AdapterExecutionTargetShellOptions,
 ): Promise<RunProcessResult> {
   const onLog = options.onLog ?? (async () => {});
+  if (target?.kind === "remote" && target.transport === "ssh" && target.sshProcessScope) {
+    return await runAdapterExecutionTargetProcess(runId, target, "sh", ["-c", command], {
+      cwd: options.cwd, env: options.env,
+      timeoutSec: options.timeoutSec ?? 15, graceSec: options.graceSec ?? 5, onLog,
+    });
+  }
   if (target?.kind === "remote") {
     const startedAt = new Date().toISOString();
     const env = sanitizeRemoteExecutionEnv(options.env);
@@ -1450,6 +1492,7 @@ export function parseAdapterExecutionTarget(value: unknown): AdapterExecutionTar
       environmentId: readStringMeta(parsed, "environmentId"),
       leaseId: readStringMeta(parsed, "leaseId"),
       remoteCwd: spec.remoteCwd,
+      sshProcessScope: parseSshProcessScope(parsed.sshProcessScope),
       spec,
     };
   }

@@ -275,7 +275,7 @@ export function environmentRunOrchestrator(
     companyId: string;
     adapterType: string;
     environment: Environment;
-    leaseMetadata: Record<string, unknown> | null;
+    lease: EnvironmentLease;
   }): Promise<Record<string, unknown> | null> {
     try {
       return await resolveEnvironmentExecutionTransport({
@@ -283,7 +283,9 @@ export function environmentRunOrchestrator(
         companyId: input.companyId,
         adapterType: input.adapterType,
         environment: input.environment,
-        leaseMetadata: input.leaseMetadata,
+        leaseId: input.lease.id,
+        lease: input.lease,
+        leaseMetadata: input.lease.metadata,
       });
     } catch (err) {
       throw new EnvironmentRunError(
@@ -483,7 +485,7 @@ export function environmentRunOrchestrator(
       companyId: input.companyId,
       adapterType: input.adapterType,
       environment,
-      leaseMetadata: leaseRecord.lease.metadata,
+      lease: leaseRecord.lease,
     });
 
     return {

@@ -1,5 +1,5 @@
+import { hasSavedExecutionStageObligation, readExecutionStageWakeObligation, notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
-import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
@@ -300,6 +300,19 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
         const candidate = toDeferredWakeCandidate(row);
+        if (row.source === "assignment" && row.triggerDetail === "system" && row.reason === candidate.deferredContextSeed.wakeReason &&
+            hasSavedExecutionStageObligation(candidate.deferredContextSeed) && candidate.queuedCommentIds.length === 0 &&
+            !readWakeChatConversationId(candidate.deferredContextSeed) &&
+            !hasInteractionContinuationWakeContext(candidate.deferredContextSeed) &&
+            !readNonEmptyString(candidate.deferredContextSeed.nativeStatusWakeIntentId) &&
+            !await readExecutionStageWakeObligation(tx as unknown as Db, {
+              companyId, issueId, agentId: row.agentId, contextSnapshot: candidate.deferredContextSeed, requireSaved: true,
+            })) {
+          await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(),
+            error: "The saved execution stage or participant changed before promotion." })
+            .where(and(eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS)));
+          continue;
+        }
         // Upgrade repair: older code could merge two conversations into one
         // saved chat wake. Split it and read the queue again.
         const conversationId = readWakeChatConversationId(candidate.deferredContextSeed);
@@ -1365,6 +1378,10 @@ export function createPostgresIssueWakeAdmission(db: Db) {
         };
         await lockIssue();
         const deferBlockedWake = createWakeRecoveryDeferral<ActivityPublication>(issueId, Boolean(durableChatRequest), {
+          readExecutionStageObligation({ request, contextSnapshot }) {
+            if (request.source !== "assignment" || request.triggerDetail !== "system" || request.reason !== contextSnapshot.wakeReason) return Promise.resolve(null);
+            return readExecutionStageWakeObligation(tx as unknown as Db, { companyId, issueId, agentId: request.agentId, contextSnapshot });
+          },
           updateWait({ requestId, agentId, condition, publications }) {
             return writeDeferredExecutionWait(tx as unknown as Db, {
               companyId, issueId, agentId, requestId,

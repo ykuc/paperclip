@@ -1,3 +1,4 @@
+import { parseSshProcessScope } from "@paperclipai/adapter-utils/ssh-process-scope";
 import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
@@ -692,9 +693,20 @@ export async function resolveEnvironmentExecutionTarget(input: {
       ? input.leaseMetadata.remoteCwd.trim()
       : parsed.config.remoteWorkspacePath;
 
+  const sshProcessScope = parseSshProcessScope(input.leaseMetadata?.sshProcessScope);
+  if (input.leaseMetadata?.preparedSshWorktree) {
+    if (!sshProcessScope) throw new Error("Prepared SSH process scope identity is missing.");
+    if (sshProcessScope.leaseId !== input.leaseId) throw new Error("Prepared SSH process scope lease identity changed.");
+    if (input.lease && sshProcessScope.runId !== input.lease.heartbeatRunId) {
+      throw new Error("Prepared SSH process scope run identity changed.");
+    }
+    if (sshProcessScope.cwd !== remoteCwd) throw new Error("Prepared SSH process scope workspace identity changed.");
+  }
+
   return {
     kind: "remote",
     transport: "ssh",
+    sshProcessScope,
     environmentId: input.environment.id ?? null,
     leaseId: input.leaseId ?? null,
     remoteCwd,

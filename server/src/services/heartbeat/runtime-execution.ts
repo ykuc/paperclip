@@ -12,6 +12,7 @@ import { usesNativeUsageDelivery } from "../native-runtime/native-usage-accounti
 import { INTERACTION_DELIVERY_DENIED, preparedRunInteractionDeliveryDenied } from "../agent-interaction-delivery.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
+import { recordPreparedSshProviderStopped } from "../ssh-prepared-task-workspace.js";
 import { environmentService } from "../environments.js";
 import { writeExecutionControl } from "../execution-control-notifications.js";
 import { inspectPluginWorkspaceForFinalization } from "../native-runtime/native-plugin-workspace-finalization.js";
@@ -961,7 +962,14 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                   issueId,
                 );
               },
-              onProviderStopped: collectStoppedInstructions,
+              onProviderStopped: async () => {
+                if (executionTarget?.kind === "remote" && executionTarget.transport === "ssh" &&
+                    executionTarget.workspaceRealization?.mode === "in_place" && executionTarget.leaseId) {
+                  await recordPreparedSshProviderStopped(db, { companyId: agent.companyId, runId: run.id,
+                    agentId: agent.id, leaseId: executionTarget.leaseId, scope: executionTarget.sshProcessScope });
+                }
+                await collectStoppedInstructions?.();
+              },
               onDispatch: markDispatchStarted,
               signal: executionControl.controller.signal,
               ...(executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" ? {

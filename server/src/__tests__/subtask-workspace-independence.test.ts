@@ -287,6 +287,46 @@ describeEmbeddedPostgres("subtasks never share an ancestor's execution workspace
       return row!;
     }
 
+    it("preserves a saved explicit existing parent workspace selection after its normal admission", async () => {
+      const fixture = await seedOldReleaseChild();
+      const service = executionWorkspaceService(db);
+      const actor = { type: "board" as const, source: "local_implicit" as const, isInstanceAdmin: true };
+      const before = await readIssue(fixture.childIssueId);
+      await service.selectTaskWorkspace({ companyId: fixture.companyId, issueId: fixture.childIssueId, actor,
+        selection: { kind: "existing", workspaceId: fixture.parentWorkspaceId }, expectedBindingRevision: before.workspaceBindingRevision,
+        requestKey: "explicit-parent-" + randomUUID() });
+      const runId = await insertRun({ companyId: fixture.companyId, agentId: fixture.agentId, issueId: fixture.childIssueId, status: "running" });
+      expect(await service.applyPendingTaskWorkspaceSelection({ companyId: fixture.companyId, issueId: fixture.childIssueId, runId, actor })).toBe(true);
+      const applied = await readIssue(fixture.childIssueId);
+      expect(await service.releaseAncestorWorkspaceBindingAtAdmission({ companyId: fixture.companyId, issueId: fixture.childIssueId, runId })).toBe(false);
+      const retained = await readIssue(fixture.childIssueId);
+      expect(retained.executionWorkspaceId).toBe(fixture.parentWorkspaceId);
+      expect(retained.workspaceSelection).toEqual(applied.workspaceSelection);
+      expect(retained.workspaceBindingRevision).toBe(applied.workspaceBindingRevision);
+      const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, fixture.parentWorkspaceId));
+      expect(workspace.sourceIssueId).toBe(fixture.parentIssueId);
+    });
+
+    it("preserves a typed applied channel-intent guard fixture", async () => {
+      const fixture = await seedOldReleaseChild();
+      // Guard-only fixture for the other trusted intent provenance. The
+      // explicit path above exercises actual selection and normal admission.
+      const selection = { version: 1 as const, source: "channel" as const,
+        selection: { kind: "existing" as const, workspaceId: fixture.parentWorkspaceId } };
+      await db.update(issues).set({ workspaceSelection: selection }).where(eq(issues.id, fixture.childIssueId));
+      expect(await executionWorkspaceService(db).releaseAncestorWorkspaceBindingAtAdmission({ companyId: fixture.companyId, issueId: fixture.childIssueId, runId: randomUUID() })).toBe(false);
+      expect((await readIssue(fixture.childIssueId)).workspaceSelection).toEqual(selection);
+      expect((await readIssue(fixture.childIssueId)).executionWorkspaceId).toBe(fixture.parentWorkspaceId);
+    });
+
+    it("still detaches an old legacy ancestor pointer that was never explicitly selected", async () => {
+      const fixture = await seedOldReleaseChild();
+      await db.update(issues).set({ workspaceSelection: { version: 1, source: "legacy", selection: { kind: "existing", workspaceId: fixture.parentWorkspaceId } } }).where(eq(issues.id, fixture.childIssueId));
+      const runId = await insertRun({ companyId: fixture.companyId, agentId: fixture.agentId, issueId: fixture.childIssueId, status: "running" });
+      expect(await executionWorkspaceService(db).releaseAncestorWorkspaceBindingAtAdmission({ companyId: fixture.companyId, issueId: fixture.childIssueId, runId })).toBe(true);
+      expect((await readIssue(fixture.childIssueId)).executionWorkspaceId).toBeNull();
+    });
+
     it("rebinds a child that is not running on its next admission and leaves the parent's workspace alone", async () => {
       const fixture = await seedOldReleaseChild();
       // The parent is writing in its workspace right now.

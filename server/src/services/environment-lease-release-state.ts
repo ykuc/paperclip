@@ -5,15 +5,17 @@ import { ENVIRONMENT_CLEANUP_RETRY_MS, pendingCleanupDeadlineSql } from "./envir
 
 
 
+import { pendingPreparedSshDisposalCondition } from "./ssh-prepared-task-workspace.js";
+
 export function pendingRunLeaseReleaseCondition(destroy: boolean) {
-  return or(eq(environmentLeases.status, "active"),
+  return or(eq(environmentLeases.status, "active"), pendingPreparedSshDisposalCondition(),
     and(eq(environmentLeases.status, "pending_cleanup"),
       sql`(${environmentLeases.metadata} ? 'nativeWorkspaceExportResume' or ${environmentLeases.metadata} ? 'sandboxStopAndRetain')`),
     destroy ? and(eq(environmentLeases.status, "retained"), eq(environmentLeases.cleanupStatus, "failed")) : undefined);
 }
 
 export function runLeaseReleaseDeadlineSql(now = Date.now()) {
-  return sql`case when ${environmentLeases.status} = 'pending_cleanup' then greatest(
+  return sql`case when (${environmentLeases.status} = 'pending_cleanup' or ${pendingPreparedSshDisposalCondition()}) then greatest(
     extract(epoch from ${environmentLeases.updatedAt}) * 1000 + ${ENVIRONMENT_CLEANUP_RETRY_MS},
     ${pendingCleanupDeadlineSql(now)}) else 0 end`;
 }

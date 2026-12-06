@@ -1391,6 +1391,8 @@ export async function runSshCommand(
     stdin?: string;
     timeoutMs?: number;
     maxBuffer?: number;
+    /** Trusted inspection must not execute user-controlled shell profiles. */
+    sourceProfiles?: boolean;
   } = {},
 ): Promise<SshCommandResult> {
   let cleanup: () => Promise<void> = () => Promise.resolve();
@@ -1418,8 +1420,9 @@ export async function runSshCommand(
     // directly when no .bash_profile exists, so a host that adds nvm in
     // .bashrc still resolves node without a double-run of the setup.
     const envArgs = envEntries.map(([key, value]) => `${key}=${shellQuote(value)}`);
+    const profiles = options.sourceProfiles === false ? [] : LOGIN_PROFILE_SOURCE_LINES;
     const remoteScript = [
-      ...LOGIN_PROFILE_SOURCE_LINES,
+      ...profiles,
       envArgs.length > 0
         ? `exec env ${envArgs.join(" ")} sh -c ${shellQuote(remoteCommand)}`
         : `exec sh -c ${shellQuote(remoteCommand)}`,
@@ -1447,6 +1450,7 @@ export async function buildSshSpawnTarget(input: {
   command: string;
   args: string[];
   env: Record<string, string>;
+  sourceProfiles?: boolean;
 }): Promise<{
   command: string;
   args: string[];
@@ -1476,7 +1480,7 @@ export async function buildSshSpawnTarget(input: {
   // directly when no .bash_profile exists, so a host that adds nvm in
   // .bashrc still resolves node without a double-run of the setup.
   const remoteScript = [
-    ...LOGIN_PROFILE_SOURCE_LINES,
+    ...(input.sourceProfiles === false ? [] : LOGIN_PROFILE_SOURCE_LINES),
     `cd ${shellQuote(input.spec.remoteCwd)}`,
     envArgs.length > 0
       ? `exec env ${envArgs.join(" ")} ${remoteCommandParts}`

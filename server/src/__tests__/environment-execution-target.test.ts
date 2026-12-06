@@ -1438,3 +1438,19 @@ describe("resolveEnvironmentExecutionTarget", () => {
     expect(execSpan!.attributes[A.execCriticalPath]).toBe(false);
   });
 });
+
+describe("prepared SSH scope target authority", () => {
+  const scope = { version: 1, pid: 42, startTime: "1234", bootId: "boot", uid: 1000, cwd: "/workspace/tasks/a", token: "a".repeat(64), leaseId: "lease", runId: "run" };
+  const resolve = (sshProcessScope: unknown, prepared = true) => {
+    mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({ driver: "ssh", config: { host: "fixture", port: 22, username: "node", remoteWorkspacePath: "/workspace" } });
+    return resolveEnvironmentExecutionTarget({ db: {} as never, companyId: "company", adapterType: "pi_local", environment: { id: "env", driver: "ssh", config: {} }, leaseId: "lease", lease: { heartbeatRunId: "run" } as never,
+      leaseMetadata: { remoteCwd: scope.cwd, ...(prepared ? { preparedSshWorktree: { logicalTaskId: "task" } } : {}), sshProcessScope } });
+  };
+  it.each([undefined, { ...scope, leaseId: "foreign" }, { ...scope, runId: "foreign" }, { ...scope, cwd: "/workspace/other" }, { ...scope, startTime: 1234 }])("fails closed for missing or mismatched prepared scope %s", async value => {
+    await expect(resolve(value)).rejects.toThrow("scope");
+  });
+  it("retains the native pinned scope and preserves ordinary SSH without opt-in", async () => {
+    await expect(resolve(scope)).resolves.toMatchObject({ transport: "ssh", sshProcessScope: scope });
+    await expect(resolve(undefined, false)).resolves.toMatchObject({ transport: "ssh" });
+  });
+});

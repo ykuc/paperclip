@@ -1,3 +1,5 @@
+import { parseObject } from "@paperclipai/adapter-utils/server-utils";
+import { prepareSshProcessScope, parseSshProcessScope, stopSshProcessScope } from "@paperclipai/adapter-utils/ssh-process-scope";
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
@@ -39,7 +41,7 @@ import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/nati
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
-import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { hasBoundRemoteStopReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -75,6 +77,7 @@ import type {
   PluginEnvironmentSyncResult,
   PluginSyncOperation,
 } from "@paperclipai/plugin-sdk";
+import { hasFinalPreparedSshStopReceipt, pendingPreparedSshDisposalCondition, resolvePreparedSshTaskWorkspace, samePreparedSshWorktree } from "./ssh-prepared-task-workspace.js";
 import { ensureSshWorkspaceReady } from "@paperclipai/adapter-utils/ssh";
 import {
   getActiveStepContext,
@@ -1229,6 +1232,43 @@ function createLocalEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
 function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
   const environmentsSvc = environmentService(db);
 
+  async function verifiedStopConfig(current: EnvironmentLease, environment: Environment) {
+    const parsed = await resolveEnvironmentDriverConfigForRuntime(db, current.companyId, environment, {});
+    if (parsed.driver !== "ssh" || parsed.config.host !== current.metadata?.host ||
+        parsed.config.port !== current.metadata?.port || parsed.config.username !== current.metadata?.username) {
+      throw new Error("SSH cleanup transport identity changed.");
+    }
+    return parsed.config;
+  }
+
+  async function disposeStoppedScope(current: EnvironmentLease, environment: Environment) {
+    if (!hasFinalPreparedSshStopReceipt(current)) throw new Error("SSH scope stop receipt is not sealed.");
+    const receipt = parseObject(current.metadata?.remoteExecutionTermination);
+    if (receipt.sshScopeDisposal === "complete") return current;
+    const scope = parseSshProcessScope(current.metadata?.sshProcessScope);
+    if (!scope || scope.leaseId !== current.id || scope.runId !== current.heartbeatRunId || scope.cwd !== current.metadata?.remoteCwd) {
+      throw new Error("SSH scope disposal identity is unknown.");
+    }
+    let complete = false;
+    try {
+      await stopSshProcessScope(await verifiedStopConfig(current, environment), scope, 0, "dispose");
+      complete = true;
+    } catch {
+      // The final stop fact survives transport failure. Its separate durable
+      // disposal obligation is recovered by the existing cleanup worker.
+    }
+    const [saved] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+      updatedAt: new Date(),
+      metadata: sql`jsonb_set(${environmentLeases.metadata}, '{remoteExecutionTermination,sshScopeDisposal}', ${JSON.stringify(complete ? "complete" : "pending")}::jsonb)`,
+    }).where(and(eq(environmentLeases.id, current.id), eq(environmentLeases.companyId, current.companyId),
+      eq(environmentLeases.heartbeatRunId, current.heartbeatRunId!),
+      sql`${environmentLeases.metadata}->'sshProcessScope' = ${JSON.stringify(scope)}::jsonb`,
+      sql`${environmentLeases.metadata}->'remoteExecutionTermination' = ${JSON.stringify(receipt)}::jsonb`,
+      inArray(environmentLeases.status, ["released", "expired", "failed"]))).returning(),
+      { companyId: current.companyId, runId: current.heartbeatRunId ?? undefined, leaseId: current.id });
+    return saved ? toEnvironmentLeaseSnapshot(saved) : current;
+  }
+
   return {
     driver: "ssh",
 
@@ -1242,35 +1282,143 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
         throw new Error(`Expected SSH environment config for driver "${input.environment.driver}".`);
       }
 
-      const { remoteCwd } = await ensureSshWorkspaceReady(parsed.config);
-      return await environmentsSvc.acquireLease({
-        companyId: input.companyId,
-        environmentId: input.environment.id,
-        executionWorkspaceId: input.executionWorkspaceId,
-        issueId: input.issueId,
-        heartbeatRunId: input.heartbeatRunId,
-        leasePolicy: "ephemeral",
-        provider: "ssh",
-        assertCompanyBinding: input.assertCompanyBinding,
-        providerLeaseId: `ssh://${parsed.config.username}@${parsed.config.host}:${parsed.config.port}${remoteCwd}`,
-        metadata: {
-          ...(input.agentId ? { agentId: input.agentId } : {}),
-          driver: input.environment.driver,
-          executionWorkspaceMode: input.executionWorkspaceMode,
-          host: parsed.config.host,
-          port: parsed.config.port,
-          username: parsed.config.username,
-          remoteWorkspacePath: parsed.config.remoteWorkspacePath,
-          remoteCwd,
-        },
+      return await db.transaction(async (tx) => {
+        const prepared = await resolvePreparedSshTaskWorkspace(tx as unknown as Db, { ...input, lockLogicalTask: true }, parsed.config);
+        const { remoteCwd } = prepared ? { remoteCwd: prepared.cwd } : await ensureSshWorkspaceReady(parsed.config);
+        const lease = await environmentService(tx as unknown as Db).acquireLease({
+          companyId: input.companyId,
+          environmentId: input.environment.id,
+          executionWorkspaceId: input.executionWorkspaceId,
+          issueId: input.issueId,
+          heartbeatRunId: input.heartbeatRunId,
+          leasePolicy: "ephemeral",
+          provider: "ssh",
+          assertCompanyBinding: prepared ? true : input.assertCompanyBinding,
+          providerLeaseId: `ssh://${parsed.config.username}@${parsed.config.host}:${parsed.config.port}${remoteCwd}`,
+          metadata: {
+            ...(input.agentId ? { agentId: input.agentId } : {}),
+            driver: input.environment.driver,
+            executionWorkspaceMode: input.executionWorkspaceMode,
+            host: parsed.config.host,
+            port: parsed.config.port,
+            username: parsed.config.username,
+            remoteWorkspacePath: parsed.config.remoteWorkspacePath,
+            remoteCwd,
+            ...(prepared ? {
+              preparedSshWorktree: prepared,
+              workspaceRealization: { mode: "in_place", authoritativeRoot: remoteCwd },
+            } : {}),
+          },
+        });
+        if (!prepared) return lease;
+        // No provider can start until this process identity is durably attached
+        // to the native lease. An unpinned idle scope expires without launching.
+        const scope = await prepareSshProcessScope(parsed.config, {
+          cwd: prepared.cwd, leaseId: lease.id, runId: input.heartbeatRunId!,
+        });
+        const [saved] = await tx.update(environmentLeases).set({
+          metadata: { ...lease.metadata, sshProcessScope: scope },
+        }).where(eq(environmentLeases.id, lease.id)).returning();
+        return saved as EnvironmentLease;
       });
     },
 
     async releaseRunLease(input) {
+      const current = await environmentsSvc.getLeaseById(input.lease.id);
+      if (current?.metadata?.preparedSshWorktree) {
+        if (current.companyId !== input.lease.companyId || current.environmentId !== input.environment.id ||
+            current.heartbeatRunId !== input.lease.heartbeatRunId || current.executionWorkspaceId !== input.lease.executionWorkspaceId ||
+            current.providerLeaseId !== input.lease.providerLeaseId || current.provider !== "ssh") {
+          throw new Error("Invalid SSH cleanup ownership.");
+        }
+        if (!hasBoundRemoteStopReceipt(current)) {
+          throw new Error("Prepared SSH provider stop is unconfirmed; task workspace remains held.");
+        }
+        if (hasFinalPreparedSshStopReceipt(current)) return disposeStoppedScope(current, input.environment);
+        const scope = parseSshProcessScope(current.metadata.sshProcessScope);
+        if (!scope || scope.leaseId !== current.id || scope.runId !== current.heartbeatRunId || scope.cwd !== current.metadata.remoteCwd) {
+          throw new Error("SSH scope identity is unknown; task workspace remains held.");
+        }
+        const config = await verifiedStopConfig(current, input.environment);
+        await stopSshProcessScope(config, scope);
+        const released = await environmentsSvc.releaseLease(current.id, input.status, {
+          cleanupStatus: "success",
+          remoteExecutionTermination: { ...(current.metadata.remoteExecutionTermination as Record<string, unknown>), sshScopeState: "sealed", sshScopeDisposal: "pending" },
+        });
+        // The stopped leader stays frozen until durable receipt persistence.
+        // Losing this acknowledgement is safe: retry inspects the same scope.
+        return released ? disposeStoppedScope(released, input.environment) : released;
+      }
       return await environmentsSvc.releaseLease(input.lease.id, input.status);
     },
 
+    async destroyRunLease(input) {
+      const current = await environmentsSvc.getLeaseById(input.lease.id);
+      if (!current || current.companyId !== input.lease.companyId || current.environmentId !== input.environment.id ||
+          current.heartbeatRunId !== input.lease.heartbeatRunId || current.providerLeaseId !== input.lease.providerLeaseId ||
+          current.executionWorkspaceId !== input.lease.executionWorkspaceId || current.provider !== "ssh" ||
+          !current.metadata?.preparedSshWorktree) throw new Error("Invalid SSH cleanup ownership.");
+      if (hasFinalPreparedSshStopReceipt(current)) return disposeStoppedScope(current, input.environment);
+      const scope = parseSshProcessScope(current.metadata.sshProcessScope);
+      if (!scope || scope.leaseId !== current.id || scope.runId !== current.heartbeatRunId ||
+          scope.cwd !== current.metadata.remoteCwd || !["active", "pending_cleanup"].includes(current.status)) {
+        throw new Error("SSH scope identity is unknown; task workspace remains held.");
+      }
+      const config = await verifiedStopConfig(current, input.environment);
+      await stopSshProcessScope(config, scope);
+      const receipt = remoteTerminationReceipt(current, { providerLeaseId: current.providerLeaseId, state: "stopped" });
+      if (!receipt) throw new Error("SSH cleanup termination identity is missing.");
+      const released = await environmentsSvc.releaseLease(current.id, "released", {
+        cleanupStatus: "success", remoteExecutionTermination: { ...receipt, sshScopeState: "sealed", sshScopeDisposal: "pending" },
+      });
+      return released ? disposeStoppedScope(released, input.environment) : released;
+    },
+
+    async flushDeferredOrphanCleanups() {
+      const rows = await db.select().from(environmentLeases).where(pendingPreparedSshDisposalCondition()).orderBy(environmentLeases.updatedAt, environmentLeases.id).limit(100);
+      let recovered = 0;
+      for (const row of rows) {
+        try {
+          const environment = row.environmentId ? await environmentsSvc.getById(row.environmentId) : null;
+          if (!environment) continue;
+          const saved = await disposeStoppedScope(toEnvironmentLeaseSnapshot(row), environment);
+          if (parseObject(saved.metadata?.remoteExecutionTermination).sshScopeDisposal === "complete") recovered++;
+        } catch { /* Keep the durable obligation until exact cleanup is possible. */ }
+        finally {
+          // Invalid/missing transport authority also backs off; an old failed
+          // head cannot monopolize a bounded recovery page.
+          await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ updatedAt: new Date() })
+            .where(and(eq(environmentLeases.id, row.id), eq(environmentLeases.companyId, row.companyId), pendingPreparedSshDisposalCondition())),
+            { companyId: row.companyId, runId: row.heartbeatRunId ?? undefined, leaseId: row.id });
+        }
+      }
+      return { recovered, pending: rows.length - recovered };
+    },
+
     async realizeWorkspace(input) {
+      const pinned = input.lease.metadata?.preparedSshWorktree;
+      if (pinned) {
+        const current = await environmentsSvc.getLeaseById(input.lease.id);
+        if (!current || current.status !== "active" || current.companyId !== input.lease.companyId ||
+            current.environmentId !== input.environment.id || current.heartbeatRunId !== input.lease.heartbeatRunId ||
+            current.executionWorkspaceId !== input.lease.executionWorkspaceId ||
+            !samePreparedSshWorktree(current.metadata?.preparedSshWorktree, pinned)) {
+          throw new Error("Invalid or stale prepared SSH task workspace lease.");
+        }
+      }
+      const parsed = await resolveEnvironmentDriverConfigForRuntime(db, input.lease.companyId, input.environment, {});
+      if (parsed.driver !== "ssh") throw new Error("Expected SSH environment config.");
+      const prepared = await resolvePreparedSshTaskWorkspace(db, {
+        environment: input.environment, companyId: input.lease.companyId,
+        executionWorkspaceId: input.lease.executionWorkspaceId, issueId: input.lease.issueId,
+        heartbeatRunId: input.lease.heartbeatRunId, leaseId: input.lease.id,
+        agentId: typeof input.lease.metadata?.agentId === "string" ? input.lease.metadata.agentId : null,
+      }, parsed.config);
+      if (!samePreparedSshWorktree(prepared, input.lease.metadata?.preparedSshWorktree ?? null) ||
+          (prepared && (input.lease.status !== "active" || input.lease.environmentId !== input.environment.id || input.lease.metadata?.remoteCwd !== prepared.cwd))) {
+        throw new Error("Invalid or stale prepared SSH task workspace lease.");
+      }
+
       const record = buildWorkspaceRealizationRecordFromDriverInput({
         environment: input.environment,
         lease: input.lease,
@@ -4314,6 +4462,11 @@ export function environmentRuntimeService(
             } finally {
               clearInterval(renewal);
             }
+            continue;
+          }
+          if (environment && hasFinalPreparedSshStopReceipt(leaseSnapshot)) {
+            const lease = await requireDriverKey("ssh").releaseRunLease({ environment, lease: leaseSnapshot, status });
+            if (lease) released.push({ environment, lease, leaseContext: { executionWorkspaceId: lease.executionWorkspaceId, executionWorkspaceMode: null } });
             continue;
           }
           if (!environment) {
