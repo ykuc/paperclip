@@ -2009,6 +2009,109 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     input.run = run;
   }
 
+  it("does not open the host project checkout when the agent uses an isolated runtime", async () => {
+    const { input, source, issue } = await fixture();
+    const bootstrap = join(home, "isolated-bootstrap");
+    await mkdir(bootstrap);
+    await db.update(projectWorkspaces).set({
+      cwd: source,
+      repoUrl: "https://github.com/example/qualification.git",
+    }).where(eq(projectWorkspaces.id, issue.projectWorkspaceId!));
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId: issue.companyId,
+      projectId: issue.projectId,
+      projectWorkspaceId: issue.projectWorkspaceId,
+      sourceIssueId: issue.id,
+      name: "Isolated bootstrap",
+      cwd: bootstrap,
+      mode: "adapter_managed",
+      strategyType: "project_primary",
+      providerType: "local_fs",
+      status: "active",
+    }).returning();
+    input.agent = {
+      ...input.agent,
+      runtimeConfig: {
+        isolatedRuntimeLaunchPolicy: {
+          version: 1,
+          command: "/tmp/runtime-dispatch",
+          cwd: bootstrap,
+          extraArgs: [],
+        },
+      },
+    };
+    input.policy.requestedExecutionWorkspaceMode = "agent_default";
+    input.policy.effectiveExecutionWorkspaceMode = "agent_default";
+    input.config.mergedConfig = { cwd: bootstrap };
+    await reuse(input, toExecutionWorkspace(workspace));
+    const materialize = vi.spyOn(managedRepositoryCheckout, "materializeManagedProjectWorkspace")
+      .mockResolvedValue({ cwd: source, warning: null });
+    await prepareHeartbeatWorkspace(db, input);
+    expect(materialize).not.toHaveBeenCalled();
+  });
+
+  it("does not select a host isolated workspace when retrying an isolated runtime", async () => {
+    const { input, issue } = await fixture();
+    const bootstrap = join(home, "isolated-bootstrap-retry");
+    await mkdir(bootstrap);
+    const sourceRun = input.run;
+    await db.update(heartbeatRuns).set({
+      status: "failed",
+      errorCode: "setup_failed",
+      finishedAt: new Date(),
+    }).where(eq(heartbeatRuns.id, sourceRun.id));
+    await db.update(agents).set({
+      runtimeConfig: {
+        isolatedRuntimeLaunchPolicy: {
+          version: 1,
+          command: "/tmp/runtime-dispatch",
+          cwd: bootstrap,
+          extraArgs: [],
+        },
+      },
+    }).where(eq(agents.id, input.agent.id));
+    const requestId = randomUUID();
+    const [next] = await db.insert(heartbeatRuns).values({
+      companyId: issue.companyId,
+      agentId: input.agent.id,
+      issueId: issue.id,
+      scopeKind: "issue",
+      status: "running",
+      runtimeMode: "legacy",
+      contextSnapshot: {
+        issueId: issue.id,
+        previousRunId: sourceRun.id,
+        taskRetryRequestId: requestId,
+        forceFreshSession: true,
+      },
+    }).returning();
+    await db.insert(agentWakeupRequests).values({
+      id: requestId,
+      companyId: issue.companyId,
+      agentId: input.agent.id,
+      source: "on_demand",
+      reason: "task_retry",
+      status: "coalesced",
+      requestedByActorType: "user",
+      requestedByActorId: "local-board",
+      runId: next.id,
+      payload: {
+        issueId: issue.id,
+        taskRetry: {
+          schema: "paperclip.task-retry.v1",
+          generationId: requestId,
+          sourceRunId: sourceRun.id,
+          actorId: "local-board",
+          actorSource: "local_implicit",
+          strategy: "evaluate",
+        },
+      },
+    });
+    expect(await readFreshWorkspaceReadiness(db, next)).toBeNull();
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, requestId));
+    expect(wake?.payload).toMatchObject({ taskRetry: { strategy: "evaluate" } });
+  });
+
   async function persistRecoveryInput(input: HeartbeatWorkspacePreparationInput, workspaceId: string, cwd: string) {
     const issue = await readIssue(input.task.issueId!);
     const admitted = buildNativeExecutionInput({ companyId: input.agent.companyId, agentId: input.agent.id,

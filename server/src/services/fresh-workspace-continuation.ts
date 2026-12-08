@@ -1,7 +1,7 @@
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 import { persistActivity } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
@@ -22,6 +22,7 @@ import { nativeExecutionUsesTaskWorkspace } from "./heartbeat/external-provider.
 import { preparePluginWorkspace, type WorkspaceWorkers } from "./plugin-workspaces.js";
 import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readFreshContinuationReadiness } from "./fresh-continuation-fallback.js";
+import { hasIsolatedRuntimeLaunchPolicy } from "./heartbeat/isolated-runtime-launch-policy.js";
 
 export type ContinuationReadiness =
   | { mode: "resume_preserved_workspace"; preservationReceiptId: string }
@@ -483,6 +484,12 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         return readiness;
       }
     }
+    const [runtimeAgent] = await db.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(and(
+      eq(agents.id, run.agentId), eq(agents.companyId, run.companyId),
+    )).limit(1);
+    // The dispatcher owns the checkout. A host isolated workspace is rejected
+    // by the launch fence, and launchd cannot open the host Git directory.
+    if (hasIsolatedRuntimeLaunchPolicy(runtimeAgent ?? {})) return null;
     const leases = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
       eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, source.id),
     ));
